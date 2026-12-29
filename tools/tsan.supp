@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Suppressions for running the tests under ThreadSanitizer:
+#
+#   TSAN_OPTIONS="detect_deadlocks=0 suppressions=$PWD/tools/tsan.supp" blood test --tsan
+#
+# libchdb is not built for ThreadSanitizer, which therefore sees its locks
+# but not what they protect, and reports every access inside it as a race.
+# These lines leave what happens inside libchdb out, so that what remains is
+# about this project's Blood code.
+#
+# detect_deadlocks=0 is needed as well, and for a different reason: while
+# libchdb is being loaded, the sanitizer's deadlock detector counts more
+# locks on one thread than the 64 it can track, and stops the process at an
+# internal check before any test code has run. A C program that links
+# libchdb and calls nothing shows the same.
+called_from_lib:libchdb.so
+race:libchdb.so

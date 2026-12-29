@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// A query on a connection that has been closed.
+//
+// expect: use_after_move
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    chdb.Connection.close(move conn)
+    let _ = conn.query_bytes("SELECT 1", .CSV)?
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

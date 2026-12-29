@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// A database handle cannot be duplicated: giving it away ends the first name.
+//
+// expect: use_after_move
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let db = chdb.Database.open_memory()?
+    let other = move db
+    chdb.Database.close(move other)
+    let conn = db.connect()?
+    chdb.Connection.close(move conn)
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests that every `Format` variant is a name chDB knows, and that the formats
+// which work in both directions carry rows out of one table and into another.
+
+// The error code of `SELECT 'x' AS s` written in `format`; 0 if it succeeds.
+priv fn write_code(conn: Connection, format: Format) -> i32 needs { Sys } {
+    try { let _ = conn.query_bytes("SELECT 'x' AS s", format)?; 0 } catch { e => e.code }
+}
+
+test "every variant that writes is a format chDB knows" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let formats: Vec<Format> = [
+            .CSV, .CSVWithNames, .CSVWithNamesAndTypes, .TSV, .TSVRaw, .TSVWithNames, .TSVWithNamesAndTypes, .Values,
+            .JSON, .JSONCompact, .JSONEachRow, .JSONCompactEachRow, .JSONCompactEachRowWithNames,
+            .JSONCompactEachRowWithNamesAndTypes, .JSONStringsEachRow, .JSONObjectEachRow,
+            .Parquet, .Arrow, .ArrowStream, .ORC, .Avro, .Native, .RowBinary, .RowBinaryWithNames,
+            .RowBinaryWithNamesAndTypes, .MsgPack,
+            .Pretty, .PrettyCompact, .PrettySpace, .PrettyNoEscapes, .Vertical, .Markdown, .RawBLOB, .Null,
+        ]
+        for f in formats {
+            // 73 would be UNKNOWN_FORMAT; any other failure is a surprise too.
+            assert write_code(conn, f) == 0
+        }
+        // The one variant that only reads.
+        let _ = conn.query_bytes("CREATE TABLE lines (line String) ENGINE = Memory", .CSV)?
+        let ins = conn.insert_stream("INSERT INTO lines", .LineAsString)?
+        defer InsertStream.close(move ins)
+        ins.append("first line\nsecond, with a comma\n")?
+        assert ins.finish()?.rows_written == 2
+    }
+}
+
+test "formats write what their names promise" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let sql = "SELECT 1 AS x, 'a\tb' AS s"
+        assert conn.query_str(sql, .CSV)? == "1,\"a\tb\"\n"
+        assert conn.query_str(sql, .CSVWithNames)? == "\"x\",\"s\"\n1,\"a\tb\"\n"
+        assert conn.query_str(sql, .TSV)? == "1\ta\\tb\n"
+        assert conn.query_str(sql, .TSVRaw)? == "1\ta\tb\n"
+        assert conn.query_str(sql, .TSVWithNamesAndTypes)? == "x\ts\nUInt8\tString\n1\ta\\tb\n"
+        assert conn.query_str(sql, .JSONEachRow)? == "{\"x\":1,\"s\":\"a\\tb\"}\n"
+        assert conn.query_str(sql, .JSONCompactEachRow)? == "[1, \"a\\tb\"]\n"
+        assert conn.query_str(sql, .Values)? == "(1,'a\\tb')"
+        assert std.text.contains(conn.query_str(sql, .Vertical)?, "x: 1")
+        assert conn.query_bytes(sql, .Null)?.is_empty()
+        // Parquet files start with the bytes "PAR1".
+        assert std.bytes.starts_with(conn.query_bytes(sql, .Parquet)?.view_of(), "PAR1")
+    }
+}
+
+test "a format without a variant goes by name, and an unknown name is error 73" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert conn.query_str("SELECT 1 AS x", .Named("JSONCompactStringsEachRow"))? == "[\"1\"]\n"
+        assert write_code(conn, .Named("NoSuchFormat")) == 73
+        assert Format.Named("Anything").name() == "Anything"
+        assert Format.CSVWithNames.name() == "CSVWithNames"
+        assert Format.TSV == Format.TSV
+        assert Format.TSV != Format.TSVRaw
+    }
+}
+
+test "rows leave in a format and come back through an insert in the same format" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let _ = conn.query_bytes("CREATE TABLE source (id UInt32, name String, amount Decimal(12, 2), day Date, score Nullable(Float64)) ENGINE = Memory", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO source SELECT number, concat('名前 \"', toString(number), '\"\\t\\n'), number / 4, toDate('2026-01-01') + number, if(number % 3 = 0, NULL, number / 7) FROM numbers(500)", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE copy AS source", .CSV)?
+        let fingerprint = "SELECT count(), sum(cityHash64(id, name, amount, day, score)) FROM "
+        let expected = conn.query_str("${fingerprint}source", .CSV)?
+
+        let formats: Vec<Format> = [
+            .CSV, .CSVWithNames, .CSVWithNamesAndTypes, .TSV, .TSVWithNames, .TSVWithNamesAndTypes, .Values,
+            .JSONEachRow, .JSONCompactEachRow, .JSONCompactEachRowWithNamesAndTypes, .JSONStringsEachRow,
+            .Parquet, .Arrow, .ArrowStream, .ORC, .Avro, .Native, .RowBinary, .RowBinaryWithNamesAndTypes, .MsgPack,
+        ]
+        for f in formats {
+            let _ = conn.query_bytes("TRUNCATE TABLE copy", .CSV)?
+            let bytes = conn.query_bytes("SELECT * FROM source ORDER BY id", f)?
+            let ins = conn.insert_stream("INSERT INTO copy", f)?
+            defer InsertStream.close(move ins)
+            ins.append(bytes)?
+            assert ins.finish()?.rows_written == 500
+            assert conn.query_str("${fingerprint}copy", .CSV)? == expected
+        }
+    }
+}

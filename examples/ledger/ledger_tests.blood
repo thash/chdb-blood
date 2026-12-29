@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace ledger
+
+// A hand-written statement. Every value is made up. It covers a quoted
+// description with a comma, a refund, Japanese text, and the classic
+// 0.10 + 0.20 case that binary floating point gets wrong.
+priv const SMALL: str = "date,category,description,amount
+2026-01-05,食費,スーパー,1280.50
+2026-01-09,交通費,電車,200.00
+2026-01-20,食費,\"弁当, お茶\",0.10
+2026-01-21,食費,パン,0.20
+2026-02-01,住居費,家賃,80000.00
+2026-02-03,食費,\"返金, \"\"弁当\"\"\",-500.25
+"
+
+priv const SMALL_REPORT: str = "month     count           total  category
+2026-01       1          200.00  交通費
+2026-01       3         1280.80  食費
+2026-01       4         1480.80  (subtotal)
+2026-02       1        80000.00  住居費
+2026-02       1         -500.25  食費
+2026-02       2        79499.75  (subtotal)
+total         6        80980.55
+"
+
+test "the command line is parsed" {
+    let a = parse_args(["generate", "out.csv"])?
+    assert a is .Generate { .. }
+    if a is .Generate { path, rows } {
+        assert path == "out.csv"
+        assert rows == 500
+    }
+    let b = parse_args(["generate", "out.csv", "12"])?
+    if b is .Generate { rows, .. } {
+        assert rows == 12
+    }
+    let c = parse_args(["report", "明細.csv"])?
+    assert c is .Report { .. }
+    if c is .Report { path } {
+        assert path == "明細.csv"
+    }
+}
+
+test "a bad command line is a usage error" {
+    let none: Vec<str> = Vec.new()
+    assert usage_error(none)
+    assert usage_error(["report"])
+    assert usage_error(["report", "a.csv", "b.csv"])
+    assert usage_error(["generate"])
+    assert usage_error(["generate", "a.csv", "many"])
+    assert usage_error(["generate", "a.csv", "-3"])
+    assert usage_error(["generate", "a.csv", "10000001"])
+    assert usage_error(["delete", "a.csv"])
+    // chDB would read these as wildcards.
+    assert usage_error(["report", "2026-*.csv"])
+    assert usage_error(["report", "{2026}.csv"])
+    assert usage_error(["generate", "what?.csv"])
+}
+
+priv fn usage_error(args: [str]) -> bool {
+    try { let _ = parse_args(args)?; false } catch { Usage { .. } => true }
+}
+
+test "totals are added up exactly in Blood" {
+    let r = summarize([
+        Line { month: "2026-01", category: "食費", count: 2, total: decimal.Decimal.parse_exact("0.10")? },
+        Line { month: "2026-01", category: "交通費", count: 1, total: decimal.Decimal.parse_exact("0.20")? },
+    ])?
+    assert r.lines.len() == 2
+    assert r.count == 3
+    // 0.1 + 0.2 in binary floating point is 0.30000000000000004.
+    assert money(r.total) == "0.30"
+    assert r.lines[0].category == "食費"
+    assert money(r.lines[0].total) == "0.10"
+}
+
+test "no lines make an empty report" {
+    let none: Vec<Line> = Vec.new()
+    let r = summarize(move none)?
+    assert r.lines.len() == 0
+    assert r.count == 0
+    assert money(r.total) == "0.00"
+    assert render(r)? == "month     count           total  category\ntotal         0            0.00\n"
+}
+
+test "money always shows two decimals" {
+    assert money(decimal.Decimal.parse_exact("1280.5")?) == "1280.50"
+    assert money(decimal.Decimal.parse_exact("-200")?) == "-200.00"
+    assert money(decimal.Decimal.ZERO) == "0.00"
+}
+
+test "a small statement is read and totalled" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // A path with a space, a quote, Japanese text and a backslash. It
+        // reaches chDB as a value and not as SQL, and the backslash is not
+        // read as the start of an escape: `\t` in the name stays two
+        // characters instead of turning into a tab.
+        let path = dir.join("明細 'テスト' a\\tb.csv")?
+        std.sys.Fs.write_atomic(path, SMALL)?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let r = report(conn, path)?
+        assert r.lines.len() == 4
+        assert r.count == 6
+        assert money(r.total) == "80980.55"
+        assert render(r)? == SMALL_REPORT
+    }
+}
+
+test "a generated statement is reproducible and agrees with chDB's own total" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("first.csv")?
+        let second = dir.join("second.csv")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        generate(conn, first, 1000)?
+        generate(conn, second, 1000)?
+        assert std.sys.Fs.read_text(first)? == std.sys.Fs.read_text(second)?
+
+        let r = report(conn, first)?
+        assert r.count == 1000
+        // 6 months of 8 categories.
+        assert r.lines.len() == 48
+
+        // The grand total was added up in Blood from 48 lines that arrived as
+        // 16-byte integers. chDB adds up the 1000 amounts itself and prints the
+        // sum as text; both are exact decimals, so the texts are equal.
+        let check = conn.query_with_params(
+            "SELECT count(), sum(amount) FROM file({path:String}, 'CSVWithNames', '${SCHEMA}') SETTINGS output_format_decimal_trailing_zeros = 1",
+            .TSV, [chdb.Param.of("path", first)])?
+        defer chdb.QueryResult.close(move check)
+        assert check.to_str()? == "1000\t${money(r.total)}\n"
+    }
+}
+
+test "generate replaces an existing file" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("statement.csv")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        generate(conn, path, 40)?
+        generate(conn, path, 7)?
+        assert report(conn, path)?.count == 7
+    }
+}
+
+test "a missing file is reported by chDB" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("nothing-here.csv")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let message: str = try { let _ = report(conn, path)?; "" } catch {
+            chdb.Error { message, .. } => message
+            Unexpected { what } => what
+        }
+        assert std.text.contains(message, "nothing-here.csv")
+    }
+}
+
+test "an amount that is not a two-decimal number is refused, not rounded" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let words = dir.join("words.csv")?
+        let three = dir.join("three.csv")?
+        std.sys.Fs.write_atomic(words, "date,category,description,amount\n2026-01-05,食費,スーパー,abc\n")?
+        std.sys.Fs.write_atomic(three, "date,category,description,amount\n2026-01-05,食費,スーパー,12.345\n")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        assert refused(conn, words)
+        assert refused(conn, three)
+    }
+}
+
+priv fn refused(conn: chdb.Connection, path: str) -> bool needs { chdb.Sys } {
+    try { let _ = report(conn, path)?; false } catch {
+        chdb.Error { .. } => true
+        Unexpected { .. } => false
+    }
+}
+
+test "a date that is not a real day written as YYYY-MM-DD is refused, not filed elsewhere" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("dates.csv")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // With a typed Date column chDB would accept all of these except the
+        // last: as January 1970, as March 2026, or as the day they resemble.
+        for date in ["2026-13-45", "", "2026-02-30", "2026/01/05", "20260105", "2026-1-5", "notadate"] {
+            std.sys.Fs.write_atomic(path, "date,category,description,amount\n$date,食費,スーパー,1.00\n")?
+            assert refused(conn, path)
+        }
+
+        // The last day of a leap-year February is real, and so are days
+        // before 1970, which chDB's plain Date type cannot hold.
+        std.sys.Fs.write_atomic(path, "date,category,description,amount\n2028-02-29,食費,スーパー,1.00\n")?
+        assert report(conn, path)?.lines[0].month == "2028-02"
+        std.sys.Fs.write_atomic(path, "date,category,description,amount\n1969-12-31,食費,スーパー,1.00\n")?
+        assert report(conn, path)?.lines[0].month == "1969-12"
+    }
+}
+
+test "amounts in other notations are refused" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("amounts.csv")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        for amount in ["12.345", "1e2", "+5", "1,280", "", ".5", "5.", "12345678901"] {
+            std.sys.Fs.write_atomic(path, "date,category,description,amount\n2026-01-05,食費,スーパー,\"$amount\"\n")?
+            assert refused(conn, path)
+        }
+        for amount in ["0", "-0.01", "5.5", "1234567890.12"] {
+            std.sys.Fs.write_atomic(path, "date,category,description,amount\n2026-01-05,食費,スーパー,$amount\n")?
+            assert report(conn, path)?.count == 1
+        }
+    }
+}
+
+test "a file whose header lacks a needed column is refused, not filled in" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("columns.csv")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // Without the check, the first of these would total everything under
+        // an empty category.
+        for text in [
+            "date,description,amount\n2026-01-05,スーパー,1.00\n",
+            "category,description,amount\n食費,スーパー,1.00\n",
+            "date,category,description\n2026-01-05,食費,スーパー\n",
+            "2026-01-05,食費,スーパー,1.00\n2026-01-06,食費,パン,2.00\n",
+        ] {
+            std.sys.Fs.write_atomic(path, text)?
+            let message: str = try { let _ = report(conn, path)?; "" } catch {
+                chdb.Error { message, .. } => message
+                Unexpected { what } => what
+            }
+            assert std.text.contains(message, "the header line must name the columns")
+        }
+    }
+}
+
+test "other layouts of the same data are read" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("layouts.csv")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        for text in [
+            // columns in another order, no description, an extra column
+            "amount,note,category,date\n1280.50,x,食費,2026-01-05\n",
+            // Windows line endings
+            "date,category,description,amount\r\n2026-01-05,食費,スーパー,1280.50\r\n",
+            // a byte order mark, as spreadsheet programs write
+            "\u{FEFF}date,category,description,amount\n2026-01-05,食費,スーパー,1280.50\n",
+            // every field quoted
+            "\"date\",\"category\",\"description\",\"amount\"\n\"2026-01-05\",\"食費\",\"スーパー\",\"1280.50\"\n",
+        ] {
+            std.sys.Fs.write_atomic(path, text)?
+            let r = report(conn, path)?
+            assert r.count == 1
+            assert r.lines[0].month == "2026-01"
+            assert r.lines[0].category == "食費"
+            assert money(r.total) == "1280.50"
+        }
+
+        // An empty category is a category; a header with no lines is an empty report.
+        std.sys.Fs.write_atomic(path, "date,category,description,amount\n2026-01-05,,スーパー,1.00\n")?
+        assert report(conn, path)?.lines[0].category == ""
+        std.sys.Fs.write_atomic(path, "date,category,description,amount\n")?
+        assert report(conn, path)?.count == 0
+    }
+}
+
+test "a category with a tab, a quote or a line break arrives as it was written" {
+    provide { chdb.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("odd.csv")?
+        std.sys.Fs.write_atomic(path, "date,category,description,amount\n2026-01-05,\"a\tb\",x,1.00\n2026-01-06,\"say \"\"hi\"\"\",x,2.00\n2026-01-07,\"two\nlines\",x,3.00\n")?
+
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // Typed columns carry the bytes themselves; no escaping is applied or undone.
+        let r = report(conn, path)?
+        assert r.lines.len() == 3
+        assert r.lines[0].category == "a\tb"
+        assert r.lines[1].category == "say \"hi\""
+        assert r.lines[2].category == "two\nlines"
+
+        // The table still has one line per category: a header, three lines, a
+        // subtotal and the total.
+        let text = render(r)?
+        assert std.text.lines(text).len() == 6
+        assert std.text.contains(text, "a\\tb")
+        assert std.text.contains(text, "two\\nlines")
+    }
+}

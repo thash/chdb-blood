@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Stopping what runs on a connection, from another task.
+///
+/// A query blocks the task that runs it until chDB answers, so a task cannot
+/// stop its own query. An `Interrupter` is taken from the connection
+/// beforehand and given to whoever decides that it has run long enough: a
+/// task that waits for a deadline, for a signal, for a key press.
+///
+/// ```blood
+/// let stop = conn.interrupter()
+/// defer chdb.Interrupter.close(move stop)
+/// scope {
+///     let watchdog = fork {
+///         std.tasks.sleep(std.time.seconds(30))?
+///         stop.interrupt()
+///     }
+///     // Fails with code 394 if the watchdog got there first.
+///     let result = conn.query(sql, .CSV)
+///     std.tasks.Task.cancel(move watchdog)
+///     ...
+/// }
+/// ```
+///
+/// For a plain time limit there is a simpler way: the ClickHouse setting
+/// `max_execution_time`, which needs no second task.
+namespace chdb
+
+/// A handle that can interrupt one connection. It is not the connection: it
+/// can be shared between tasks and kept for as long as is convenient, also
+/// after the connection is closed, when it does nothing.
+///
+/// Close it with `chdb.Interrupter.close(move stop)`.
+///
+/// Why a separate value: Blood lets only one task hold a `Connection`, and
+/// that task is the one busy with the query. What the others get is a
+/// reference to a small cell that holds the connection's C handle behind a
+/// lock. Closing the connection empties the cell under the same lock, so an
+/// interrupt either reaches a connection that is still open or finds the
+/// cell empty; it can never reach one that has been freed.
+pub struct Interrupter {
+    priv cell: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+/// A handle for interrupting this connection. Take as many as needed.
+pub fn Connection.interrupter(conn: Connection) -> Interrupter {
+    Interrupter { cell: conn.interrupt.share() }
+}
+
+/// Interrupts whatever is running on the connection: a query fails with
+/// code 394 (`QUERY_WAS_CANCELLED`), as does the next fetch of a stream and
+/// the finish of a streaming insert. The connection itself stays usable.
+/// Nothing happens if the connection is idle or closed.
+///
+/// Returns at once; the interrupted call notices a little later (within
+/// milliseconds for a query that is computing, up to a second for one that
+/// is sleeping, when measured).
+pub fn Interrupter.interrupt(i: Interrupter) needs { Sys } {
+    // The lock is held across the C call, which chdb.h documents as
+    // non-blocking, so that `Connection.close` cannot free the handle in the
+    // middle of it.
+    std.sync.Shared.with_mutex(i.cell) { mut handle =>
+        if handle != 0 {
+            Sys.interrupt(ConnHandle { raw: handle })
+        }
+    }
+}
+
+/// Another handle for the same connection, for another task to own.
+pub fn Interrupter.share(i: Interrupter) -> Interrupter {
+    Interrupter { cell: i.cell.share() }
+}
+
+/// Gives the handle back. The connection is not affected.
+pub fn Interrupter.close(move i: Interrupter) {
+    let Interrupter { cell } = move i
+    std.sync.Shared.release_mutex(move cell)
+}
+
+/// Interrupts what is running on this connection, as `Interrupter.interrupt`
+/// does. Only a task that holds the connection can call this, and such a
+/// task is not inside a query; it is for ending the streams and the insert
+/// it has open on the connection, all at once.
+pub fn Connection.interrupt(conn: Connection) needs { Sys } {
+    Sys.interrupt(ConnHandle { raw: conn.raw })
+}

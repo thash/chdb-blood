@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+Package {
+    name: "ledger"
+    version: "0.1.0"
+    entry: "ledger.main"
+    // Stdout and stderr, and the environment for the command line. The program
+    // itself opens no file: chDB reads and writes the CSV inside its C library.
+    caps: [.Stdio, .Env]
+    // The tests also create a temporary directory and write files into it.
+    test_caps: [.Stdio, .Env, .Fs]
+    deps: [Dep { name: "chdb", allow_ffi: true }, Dep { name: "decimal", source: .Blood }]
+}

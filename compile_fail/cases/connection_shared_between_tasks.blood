@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// One connection used by two tasks at once. A connection is handed from task
+// to task whole (through a channel); only an Interrupter is shared.
+//
+// expect: worker_violation
+namespace misuse
+
+fn run() needs { chdb.Sys, std.tasks.Tasks } fails { chdb.Error } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    defer chdb.Connection.close(move conn)
+    scope {
+        let other = fork { conn.query_bytes("SELECT 1", .CSV)?.len() }
+        let mine: bool = try { let _ = conn.query_bytes("SELECT 2", .CSV)?; true } catch { chdb.Error { .. } => false }
+        let theirs = std.tasks.Task.join(move other)
+        let _ = mine
+        let _ = theirs?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

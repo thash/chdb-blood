@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Streaming queries: the output of a statement one chunk at a time.
+namespace chdb
+
+/// A query whose output arrives in chunks, so that a large result never has to
+/// be in memory all at once. Close it with `chdb.QueryStream.close(move stream)`.
+///
+/// The stream borrows its connection: the compiler refuses to close the
+/// connection while a stream on it is still open. chDB needs the connection for
+/// every fetch, so a stream that outlived it could do nothing but fail.
+///
+/// ```blood
+/// let stream = conn.query_stream("SELECT number FROM numbers(10000000)", .CSV)?
+/// defer chdb.QueryStream.close(move stream)
+/// let chunk = std.bytes.Bytes.new()
+/// while stream.next_into(mut chunk)? {
+///     std.sys.Stdio.write_out(chunk)?
+/// }
+/// ```
+pub linear struct QueryStream {
+    priv raw: u64
+    priv conn: view Connection
+    priv finished: bool
+}
+
+/// Starts `sql` as a streaming query. Only statements that return rows can be
+/// streamed; chDB rejects the others, and reports a syntax error, with a
+/// message that begins "Streaming query is not supported".
+///
+/// Several streams and ordinary queries may be in progress on one connection.
+///
+/// A stream carries the rows of the result and whatever the format prints
+/// around them. With chDB 26.12.0 it is not always the same bytes as `query`:
+/// a result without rows streams as nothing at all (no header line, no empty
+/// JSON document), and the extra row of `WITH TOTALS` is not delivered.
+pub fn Connection.query_stream(conn: Connection, sql: str, format: Format) -> QueryStream needs { Sys } fails { Error } {
+    let format_name = format.name()
+    opened(Sys.stream_query_n(ConnHandle { raw: conn.raw }, sql, format_name), conn)?
+}
+
+/// Starts `sql` as a streaming query with named parameters. See
+/// `query_with_params` for how values are bound and `query_stream` for how the
+/// stream behaves.
+pub fn Connection.query_stream_with_params(conn: Connection, sql: str, format: Format, params: [Param]) -> QueryStream needs { Sys } fails { Error } {
+    opened(result_handle(call_with_params(ConnHandle { raw: conn.raw }, sql, format.name(), params, .QueryStream)?), conn)?
+}
+
+// Turns what a begin function returned into a `QueryStream`, or releases it
+// and raises the error it carries. A statement chDB refuses to stream is
+// reported here, by the handle, before any chunk is fetched.
+priv fn opened(returned: Option<ResultHandle>, conn: view Connection) -> QueryStream needs { Sys } fails { Error } {
+    let .Some(handle) = returned else {
+        fail Error { kind: .Query, code: 0, message: "chDB returned no stream" }
+    }
+    if take_error(handle) is .Some(e) {
+        Sys.destroy_query_result(handle)
+        fail e
+    }
+    QueryStream { raw: handle.raw, conn, finished: false }
+}
+
+/// Fetches the next chunk into `out`, replacing what it held, and returns true.
+/// At the end of the stream it empties `out` and returns false.
+///
+/// Passing the same buffer every time reuses its storage, so memory use stays
+/// at about one chunk however long the stream is. A chunk is one block of rows,
+/// 65409 rows by default; `SET max_block_size = N` changes that.
+///
+/// A query that fails part-way raises its error here. The stream is finished
+/// after that and still has to be closed.
+pub fn QueryStream.next_into(mut stream: QueryStream, mut out: std.bytes.Bytes) -> bool needs { Sys } fails { Error } {
+    if stream.finished {
+        out.clear()
+        return false
+    }
+    let conn = ConnHandle { raw: stream.conn.raw }
+    let .Some(chunk) = Sys.stream_fetch_result(conn, ResultHandle { raw: stream.raw }) else {
+        stream.finished = true
+        fail Error { kind: .Query, code: 0, message: "chDB returned no chunk" }
+    }
+    if take_error(chunk) is .Some(e) {
+        Sys.destroy_query_result(chunk)
+        stream.finished = true
+        fail e
+    }
+    copy_output(chunk, mut out)
+    let rows = Sys.result_rows_read(chunk)
+    Sys.destroy_query_result(chunk)
+    // The end is a chunk with neither rows nor bytes. A chunk can have bytes
+    // without rows: the header line of a result that has no rows, for example.
+    if rows == 0 && out.is_empty() {
+        stream.finished = true
+        return false
+    }
+    true
+}
+
+/// Fetches the next chunk as a new buffer, or `.None` at the end of the stream.
+pub fn QueryStream.next(mut stream: QueryStream) -> Option<std.bytes.Bytes> needs { Sys } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    if stream.next_into(mut out)? { .Some(out) } else { .None }
+}
+
+/// Closes the stream. If it was not read to the end, the query is cancelled
+/// first, so that chDB stops producing rows nobody will fetch.
+pub fn QueryStream.close(move stream: QueryStream) needs { Sys } {
+    let QueryStream { raw, conn, finished } = move stream
+    if !finished {
+        Sys.stream_cancel_query(ConnHandle { raw: conn.raw }, ResultHandle { raw })
+    }
+    Sys.destroy_query_result(ResultHandle { raw })
+}

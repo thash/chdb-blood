@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Reading the cells of a `Table` as Blood values, and its rows as structs.
+namespace chdb
+
+// ---------------------------------------------------------------------------
+// Reading cells
+// ---------------------------------------------------------------------------
+
+/// A Blood type that one cell of a result can be read as.
+///
+/// | Blood type | ClickHouse types it reads |
+/// |---|---|
+/// | `i8` to `i64`, `u8` to `u64` | Int*, UInt*, Enum (codes), IPv4, Interval, Date and Date32 (days), DateTime and Time (seconds), DateTime64 and Time64 (ticks), if the value fits |
+/// | `f64` | Float32, Float64 |
+/// | `f32` | Float32 |
+/// | `bool` | Bool, and UInt8 (what a comparison returns) |
+/// | `str` | String and types delivered as text, if valid UTF-8 |
+/// | `std.bytes.Bytes` | String, FixedString, UUID, IPv6, Int128 and wider: the raw bytes |
+/// | `decimal.Decimal` | Decimal of any precision whose value fits in 96 bits, Int*, UInt* |
+/// | `std.time.Date` | Date, Date32 |
+/// | `std.time.Timestamp` | DateTime, DateTime64: the instant, whatever time zone the column names |
+/// | `std.time.Duration` | Time, Time64 |
+/// | `Vec<T>` | Array of whatever `T` reads; Map, as a `Vec` of `(key, value)` |
+/// | `(A, B)`, `(A, B, C)`, `(A, B, C, D)` | Tuple with that many elements |
+/// | `Option<T>` | Nullable of whatever `T` reads; NULL is `.None` |
+///
+/// A Decimal column is not readable as an integer or a float: the integer chDB
+/// stores is scaled, and reading it as it is would be off by a power of ten.
+pub trait FromCell {
+    fn from_cell(c: Column, row: u64) -> Self from {} fails { Error }
+}
+
+priv fn mismatch(c: Column, wanted: str) -> Error {
+    decode_error("column `${c.name}` is ${c.type_name}, which cannot be read as $wanted")
+}
+
+// Common checks before a value is read: the row exists and is not NULL.
+priv fn check_cell(c: Column, row: u64, wanted: str) fails { Error } {
+    if row >= c.rows {
+        fail decode_error("column `${c.name}` has ${c.rows} rows, so there is no row $row")
+    }
+    if c.is_null(row) {
+        fail decode_error("column `${c.name}` is NULL in row $row; read it as Option<$wanted>")
+    }
+}
+
+// A fixed-width integer, widened to 64 bits according to its signedness. For
+// an unsigned column the result is the bit pattern of the u64.
+priv fn raw_integer(c: Column, row: u64) -> u64 {
+    let bytes = c.values.view_of()
+    let at = row * c.width
+    if c.width == 8 {
+        return std.bytes.load_u64_le(bytes, at)
+    }
+    if c.width == 4 {
+        if c.signed {
+            return std.bytes.load_i32_le(bytes, at).to_i64().cast_unsigned()
+        }
+        return std.bytes.load_u32_le(bytes, at).to_u64()
+    }
+    if c.width == 2 {
+        if c.signed {
+            return std.bytes.load_i16_le(bytes, at).to_i64().cast_unsigned()
+        }
+        return std.bytes.load_u16_le(bytes, at).to_u64()
+    }
+    let byte = bytes[at].to_u64()
+    if c.signed && byte >= 128 {
+        // Sign-extend by hand: set the 56 bits above the byte.
+        return byte | 18446744073709551360
+    }
+    byte
+}
+
+priv fn is_integer_kind(k: Kind) -> bool {
+    k == Kind.Int || k == Kind.UInt || k == Kind.Date || k == Kind.DateTime || k == Kind.Time
+}
+
+// The integer at `row` as an i64, or a failure if it does not fit.
+priv fn signed_cell(c: Column, row: u64, wanted: str, lo: i64, hi: i64) -> i64 fails { Error } {
+    check_cell(c, row, wanted)?
+    if !is_integer_kind(c.kind) {
+        fail mismatch(c, wanted)
+    }
+    let raw = raw_integer(c, row)
+    if !c.signed && raw > 9223372036854775807 {
+        fail decode_error("column `${c.name}` holds $raw in row $row, which does not fit $wanted")
+    }
+    let v = raw.cast_signed()
+    if v < lo || v > hi {
+        fail decode_error("column `${c.name}` holds $v in row $row, which does not fit $wanted")
+    }
+    v
+}
+
+// The integer at `row` as a u64, or a failure if it is negative or too large.
+priv fn unsigned_cell(c: Column, row: u64, wanted: str, hi: u64) -> u64 fails { Error } {
+    check_cell(c, row, wanted)?
+    if !is_integer_kind(c.kind) {
+        fail mismatch(c, wanted)
+    }
+    let raw = raw_integer(c, row)
+    if c.signed && raw.cast_signed() < 0 {
+        fail decode_error("column `${c.name}` holds ${raw.cast_signed()} in row $row, which does not fit $wanted")
+    }
+    if raw > hi {
+        fail decode_error("column `${c.name}` holds $raw in row $row, which does not fit $wanted")
+    }
+    raw
+}
+
+impl FromCell for i8 {
+    fn from_cell(c: Column, row: u64) -> i8 fails { Error } { signed_cell(c, row, "i8", -128, 127)?.to_i8() }
+}
+
+impl FromCell for i16 {
+    fn from_cell(c: Column, row: u64) -> i16 fails { Error } { signed_cell(c, row, "i16", -32768, 32767)?.to_i16() }
+}
+
+impl FromCell for i32 {
+    fn from_cell(c: Column, row: u64) -> i32 fails { Error } { signed_cell(c, row, "i32", -2147483648, 2147483647)?.to_i32() }
+}
+
+impl FromCell for i64 {
+    fn from_cell(c: Column, row: u64) -> i64 fails { Error } { signed_cell(c, row, "i64", -9223372036854775807 - 1, 9223372036854775807)? }
+}
+
+impl FromCell for u8 {
+    fn from_cell(c: Column, row: u64) -> u8 fails { Error } { unsigned_cell(c, row, "u8", 255)?.to_u8() }
+}
+
+impl FromCell for u16 {
+    fn from_cell(c: Column, row: u64) -> u16 fails { Error } { unsigned_cell(c, row, "u16", 65535)?.to_u16() }
+}
+
+impl FromCell for u32 {
+    fn from_cell(c: Column, row: u64) -> u32 fails { Error } { unsigned_cell(c, row, "u32", 4294967295)?.to_u32() }
+}
+
+impl FromCell for u64 {
+    fn from_cell(c: Column, row: u64) -> u64 fails { Error } { unsigned_cell(c, row, "u64", 18446744073709551615)? }
+}
+
+impl FromCell for f64 {
+    fn from_cell(c: Column, row: u64) -> f64 fails { Error } {
+        check_cell(c, row, "f64")?
+        if c.kind != Kind.Float {
+            fail mismatch(c, "f64")
+        }
+        let bytes = c.values.view_of()
+        if c.width == 4 {
+            return std.f32.from_bits(std.bytes.load_u32_le(bytes, row * 4)).to_f64()
+        }
+        std.f64.from_bits(std.bytes.load_u64_le(bytes, row * 8))
+    }
+}
+
+impl FromCell for f32 {
+    fn from_cell(c: Column, row: u64) -> f32 fails { Error } {
+        check_cell(c, row, "f32")?
+        // Float64 is refused: narrowing it would round.
+        if c.kind != Kind.Float || c.width != 4 {
+            fail mismatch(c, "f32")
+        }
+        std.f32.from_bits(std.bytes.load_u32_le(c.values.view_of(), row * 4))
+    }
+}
+
+impl FromCell for bool {
+    fn from_cell(c: Column, row: u64) -> bool fails { Error } {
+        check_cell(c, row, "bool")?
+        // ClickHouse comparisons return UInt8, so that is accepted as well.
+        if c.kind != Kind.Bool && !(c.kind == Kind.UInt && c.width == 1) {
+            fail mismatch(c, "bool")
+        }
+        c.values.view_of()[row] != 0
+    }
+}
+
+// The bytes of the value at `row`, for text and fixed-width byte columns.
+priv fn cell_bytes(c: Column, row: u64) -> [u8] {
+    if c.kind == Kind.Text {
+        return c.values.view_range(c.offsets[row], c.offsets[row + 1])
+    }
+    c.values.view_range(row * c.width, (row + 1) * c.width)
+}
+
+impl FromCell for str {
+    fn from_cell(c: Column, row: u64) -> str fails { Error } {
+        check_cell(c, row, "str")?
+        if c.kind != Kind.Text {
+            fail mismatch(c, "str")
+        }
+        std.text.from_utf8_slice(cell_bytes(c, row)) ?? {
+            fail decode_error("column `${c.name}` is not valid UTF-8 in row $row; read it as std.bytes.Bytes")
+        }
+    }
+}
+
+impl FromCell for std.bytes.Bytes {
+    fn from_cell(c: Column, row: u64) -> std.bytes.Bytes fails { Error } {
+        check_cell(c, row, "std.bytes.Bytes")?
+        if c.kind != Kind.Text && c.kind != Kind.Bytes {
+            fail mismatch(c, "std.bytes.Bytes")
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(cell_bytes(c, row))
+        out
+    }
+}
+
+impl FromCell for decimal.Decimal {
+    fn from_cell(c: Column, row: u64) -> decimal.Decimal fails { Error } {
+        check_cell(c, row, "decimal.Decimal")?
+        if c.kind == Kind.Int {
+            return decimal.Decimal.from_i64(raw_integer(c, row).cast_signed())
+        }
+        if c.kind == Kind.UInt {
+            return decimal.Decimal.from_u64(raw_integer(c, row))
+        }
+        if c.kind != Kind.Decimal {
+            fail mismatch(c, "decimal.Decimal")
+        }
+        if c.width <= 8 {
+            // Decimal32 and Decimal64: a signed integer scaled by 10^scale.
+            return decimal.Decimal.from_i64_scale(raw_integer(c, row).cast_signed(), c.scale) ?? {
+                fail decode_error("column `${c.name}` has scale ${c.scale}, which decimal.Decimal cannot hold")
+            }
+        }
+        // Decimal128 and Decimal256: a little-endian two's-complement integer
+        // of 16 or 32 bytes. decimal.Decimal keeps sign and magnitude apart.
+        let bytes = c.values.view_range(row * c.width, (row + 1) * c.width)
+        let lo = std.bytes.load_u64_le(bytes, 0)
+        let hi = std.bytes.load_u64_le(bytes, 8)
+        let negative = bytes[c.width - 1] >= 128
+        // Every byte above the low 16 must repeat the sign, or the value is
+        // wider than 128 bits.
+        let fill: u8 = if negative { 255 } else { 0 }
+        for i in 16..c.width {
+            if bytes[i] != fill {
+                fail too_wide(c, row)
+            }
+        }
+        if negative {
+            // Negate: invert all bits and add one, carrying into the high half.
+            lo = (lo ^ 18446744073709551615).wrapping_add(1)
+            hi = hi ^ 18446744073709551615
+            if lo == 0 {
+                hi = hi.wrapping_add(1)
+            }
+        }
+        try { decimal.Decimal.from_u128_scale(lo, hi, negative, c.scale)? } catch {
+            decimal.InvalidScale { .. } => { fail decode_error("column `${c.name}` has scale ${c.scale}, which decimal.Decimal cannot hold") }
+            std.Overflow { .. } => { fail too_wide(c, row) }
+        }
+    }
+}
+
+priv fn too_wide(c: Column, row: u64) -> Error {
+    decode_error("column `${c.name}` holds a value in row $row that needs more than the 96 bits of decimal.Decimal")
+}
+
+impl<T: FromCell> FromCell for Option<T> {
+    fn from_cell(c: Column, row: u64) -> Option<T> fails { Error } {
+        if c.is_null(row) {
+            return .None
+        }
+        .Some(T.from_cell(c, row)?)
+    }
+}
+
+impl FromCell for std.time.Date {
+    fn from_cell(c: Column, row: u64) -> std.time.Date fails { Error } {
+        check_cell(c, row, "std.time.Date")?
+        if c.kind != Kind.Date {
+            fail mismatch(c, "std.time.Date")
+        }
+        // Date counts days in 16 unsigned bits and Date32 in 32 signed bits;
+        // both are far inside what a civil date can express.
+        std.time.civil_from_days(raw_integer(c, row).cast_signed())
+    }
+}
+
+impl FromCell for std.time.Timestamp {
+    fn from_cell(c: Column, row: u64) -> std.time.Timestamp fails { Error } {
+        check_cell(c, row, "std.time.Timestamp")?
+        if c.kind != Kind.DateTime {
+            fail mismatch(c, "std.time.Timestamp")
+        }
+        // The stored number counts from 1970-01-01 00:00:00 UTC whatever time
+        // zone the column's type names; the zone only says how ClickHouse
+        // prints it. A Timestamp is that same instant.
+        std.time.Timestamp { ns: ticks_to_nanoseconds(c, row, "std.time.Timestamp")? }
+    }
+}
+
+impl FromCell for std.time.Duration {
+    fn from_cell(c: Column, row: u64) -> std.time.Duration fails { Error } {
+        check_cell(c, row, "std.time.Duration")?
+        if c.kind != Kind.Time {
+            fail mismatch(c, "std.time.Duration")
+        }
+        std.time.Duration { ns: ticks_to_nanoseconds(c, row, "std.time.Duration")? }
+    }
+}
+
+// The value at `row` of a DateTime, DateTime64, Time or Time64 column in
+// nanoseconds. The column counts units of 10^-scale seconds; scale is 0 for
+// the types without a precision.
+priv fn ticks_to_nanoseconds(c: Column, row: u64, wanted: str) -> i64 fails { Error } {
+    let raw = raw_integer(c, row)
+    if !c.signed && raw > 9223372036854775807 {
+        fail out_of_range(c, row, wanted)
+    }
+    let ticks = raw.cast_signed()
+    if c.scale > 9 {
+        fail decode_error("column `${c.name}` counts finer than nanoseconds, which $wanted cannot hold")
+    }
+    let factor: i64 = 1
+    for _digit in c.scale.to_u64()..9 {
+        factor = factor * 10
+    }
+    // Checked by hand: an overflowing multiplication would trap.
+    let limit = 9223372036854775807 / factor
+    if ticks > limit || ticks < -limit {
+        fail out_of_range(c, row, wanted)
+    }
+    ticks * factor
+}
+
+priv fn out_of_range(c: Column, row: u64, wanted: str) -> Error {
+    decode_error("column `${c.name}` holds a time in row $row that is outside the range of $wanted")
+}
+
+/// Reads an Array as its elements in order. A Map reads the same way: its
+/// elements are `(key, value)` pairs, in the order ClickHouse keeps them.
+impl<T: FromCell> FromCell for Vec<T> {
+    fn from_cell(c: Column, row: u64) -> Vec<T> fails { Error } {
+        check_cell(c, row, "Vec")?
+        if (c.kind != Kind.Array && c.kind != Kind.Map) || c.children.len() != 1 {
+            fail mismatch(c, "Vec")
+        }
+        let from = c.offsets[row]
+        let to = c.offsets[row + 1]
+        let out: Vec<T> = Vec.with_capacity(to - from)
+        for i in from..to {
+            out.push(T.from_cell(c.children[0], i)?)
+        }
+        out
+    }
+}
+
+// Checks that `c` is a Tuple of `arity` elements with a value at `row`.
+priv fn check_tuple(c: Column, row: u64, arity: u64) fails { Error } {
+    check_cell(c, row, "a tuple")?
+    if c.kind != Kind.Tuple || c.children.len() != arity {
+        fail mismatch(c, "a tuple of $arity")
+    }
+}
+
+impl<A: FromCell, B: FromCell> FromCell for (A, B) {
+    fn from_cell(c: Column, row: u64) -> (A, B) fails { Error } {
+        check_tuple(c, row, 2)?
+        (A.from_cell(c.children[0], row)?, B.from_cell(c.children[1], row)?)
+    }
+}
+
+impl<A: FromCell, B: FromCell, C: FromCell> FromCell for (A, B, C) {
+    fn from_cell(c: Column, row: u64) -> (A, B, C) fails { Error } {
+        check_tuple(c, row, 3)?
+        (A.from_cell(c.children[0], row)?, B.from_cell(c.children[1], row)?, C.from_cell(c.children[2], row)?)
+    }
+}
+
+impl<A: FromCell, B: FromCell, C: FromCell, D: FromCell> FromCell for (A, B, C, D) {
+    fn from_cell(c: Column, row: u64) -> (A, B, C, D) fails { Error } {
+        check_tuple(c, row, 4)?
+        (
+            A.from_cell(c.children[0], row)?,
+            B.from_cell(c.children[1], row)?,
+            C.from_cell(c.children[2], row)?,
+            D.from_cell(c.children[3], row)?,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows as structs
+// ---------------------------------------------------------------------------
+
+/// A struct that one row of a result can be read as. Write `@derive(chdb.Row)`
+/// on a struct with named fields whose types all implement `FromCell`; each
+/// field then reads the column that has its name.
+@deriver(chdb.derive_row, uses: [chdb.internal.cell])
+pub trait Row {
+    /// The column each field reads, in field order.
+    fn columns() -> Vec<str>
+    /// Builds one value from `row`. `map[i]` is the position in `t` of the
+    /// column that field `i` reads.
+    fn from_row(t: Table, row: u64, map: [u32]) -> Self from {} fails { Error }
+}
+
+/// Reads the cell for field number `slot` of a row. Called by derived impls.
+@inline
+pub fn chdb.internal.cell<T: FromCell>(t: Table, row: u64, map: [u32], slot: u64) -> T from {} fails { Error } {
+    // `Table.rows` builds `map` from the table it reads, but `from_row` is a
+    // public trait method that any code can call with a map of its own. An
+    // index that is out of range is therefore a failure like a wrong type,
+    // not a trap that ends the program.
+    if slot >= map.len() || map[slot].to_u64() >= t.columns.len() {
+        fail decode_error("a row was read with a column map that does not fit the result")
+    }
+    T.from_cell(t.columns[map[slot].to_u64()], row)?
+}

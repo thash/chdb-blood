@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests for opening databases and connections with options: persistent
+// directories, read-only handles, per-connection settings, and whose signal
+// handlers are in place. They need `.Fs` and `.Env` only for the temporary
+// directory; chDB writes the database files itself, from C.
+
+// What opening with `options` failed with, or `.None` if it opened.
+priv fn open_failure(options: OpenOptions) -> Option<Error> needs { Sys } {
+    try {
+        let db = Database.open_with(options)?
+        Database.close(move db)
+        .None
+    } catch { e => .Some(e) }
+}
+
+// What connecting with `options` failed with, or `.None` if it connected.
+priv fn connect_failure(db: Database, options: ConnectOptions) -> Option<Error> needs { Sys } {
+    try {
+        let conn = db.connect_with(options)?
+        Connection.close(move conn)
+        .None
+    } catch { e => .Some(e) }
+}
+
+// The error code `sql` fails with on `conn`, or 0 if it succeeds.
+priv fn failure_code(conn: Connection, sql: str) -> i32 needs { Sys } {
+    try { let _ = conn.query_bytes(sql, .CSV)?; 0 } catch { e => e.code }
+}
+
+// The set of signals this process catches, as the bit mask Linux reports in
+// /proc/self/status (bit N-1 for signal N). Fails rather than returning
+// nothing, so that a test cannot pass without having looked.
+priv fn caught_signals() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    for line in std.text.lines(status) {
+        if std.text.starts_with(line, "SigCgt:") {
+            let hex = std.text.trim(std.text.strip_prefix(line, "SigCgt:") ?? "")
+            return std.num.parse_u64_radix(hex, 16)?
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+// SIGTSTP (20) and SIGSYS (31): the two signals that chDB handles and the
+// Blood runtime does not, so they show whose handlers are installed.
+priv const CHDB_ONLY_SIGNALS: u64 = 1074266112   // (1 << 19) | (1 << 30)
+
+test "the option structs have the size chdb.h gives them" {
+    // 4 + 4 + 4 bytes, 4 of padding, and an 8-byte pointer.
+    assert std.mem.size_of<RawOpenOptions>() == 24
+    assert std.mem.size_of<RawConnectOptions>() == 24
+}
+
+test "a database at a path keeps its tables after it is closed" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The directory does not exist yet, and its name has a space and
+        // Japanese in it.
+        let path = dir.join("新しい データ/db")?
+
+        {
+            let db = Database.open(path)?
+            defer Database.close(move db)
+            let conn = db.connect()?
+            defer Connection.close(move conn)
+            let _ = conn.query_bytes("CREATE TABLE kept (id UInt64, name String) ENGINE = MergeTree ORDER BY id", .CSV)?
+            let _ = conn.query_bytes("INSERT INTO kept VALUES (1, 'one'), (2, 'two'), (3, 'three')", .CSV)?
+        }
+
+        // Everything above is closed; the rows have to come from the disk.
+        let db = Database.open(path)?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        assert conn.query_str("SELECT count(), max(name) FROM kept", .CSV)? == "3,\"two\"\n"
+    }
+}
+
+test "an in-memory database does not keep its tables" {
+    provide { Sys } {
+        {
+            let db = Database.open_memory()?
+            defer Database.close(move db)
+            let conn = db.connect()?
+            defer Connection.close(move conn)
+            let _ = conn.query_bytes("CREATE TABLE gone (x UInt8) ENGINE = Memory", .CSV)?
+        }
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        // 60 is UNKNOWN_TABLE.
+        assert failure_code(conn, "SELECT count() FROM gone") == 60
+    }
+}
+
+test "one directory opened twice in a process is one set of tables" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+
+        let first = Database.open(path)?
+        defer Database.close(move first)
+        let second = Database.open(path)?
+        defer Database.close(move second)
+        let a = first.connect()?
+        defer Connection.close(move a)
+        let b = second.connect()?
+        defer Connection.close(move b)
+
+        let _ = a.query_bytes("CREATE TABLE shared (x UInt8) ENGINE = MergeTree ORDER BY x", .CSV)?
+        let _ = b.query_bytes("INSERT INTO shared VALUES (7)", .CSV)?
+        assert a.query_str("SELECT x FROM shared", .CSV)? == "7\n"
+    }
+}
+
+test "an empty path and a path with a NUL byte are refused before chDB is called" {
+    provide { Sys } {
+        let .Some(empty) = open_failure(OpenOptions.at("")) else {
+            assert false
+            return
+        }
+        assert empty.kind == ErrorKind.Argument
+        assert std.text.contains(empty.message, "open_memory")
+
+        let .Some(nul) = open_failure(OpenOptions.at("/tmp/a\x00b")) else {
+            assert false
+            return
+        }
+        assert nul.kind == ErrorKind.Argument
+        assert std.text.contains(nul.message, "NUL")
+
+        let .Some(arg) = open_failure(OpenOptions.memory().with_arg("--x=\x00")) else {
+            assert false
+            return
+        }
+        assert arg.kind == ErrorKind.Argument
+    }
+}
+
+test "a path that cannot be a directory fails to open" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("plain-file")?
+        std.sys.Fs.write_atomic(file, "not a directory")?
+
+        let .Some(e) = open_failure(OpenOptions.at("$file/db")) else {
+            assert false
+            return
+        }
+        assert e.kind == ErrorKind.Open
+        assert std.text.contains(e.message, "plain-file/db")
+
+        // The failed open left the engine usable.
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+test "a read-only database refuses writes with code 164 and still reads" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        {
+            let db = Database.open(path)?
+            defer Database.close(move db)
+            let conn = db.connect()?
+            defer Connection.close(move conn)
+            let _ = conn.query_bytes("CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x", .CSV)?
+            let _ = conn.query_bytes("INSERT INTO t VALUES (1), (2)", .CSV)?
+        }
+
+        let db = Database.open_with(OpenOptions.at(path).with_read_only(true))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        assert conn.query_str("SELECT sum(x) FROM t", .CSV)? == "3\n"
+        assert failure_code(conn, "INSERT INTO t VALUES (3)") == 164
+        assert failure_code(conn, "DROP TABLE t") == 164
+        // readonly = 2 still lets a session change its own settings.
+        assert failure_code(conn, "SET max_threads = 1") == 0
+        assert conn.query_str("SELECT getSetting('readonly')", .CSV)? == "2\n"
+    }
+}
+
+test "a read-only connection sits beside a writable one" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let writer = db.connect()?
+        defer Connection.close(move writer)
+        let reader = db.connect_with(ConnectOptions.default().with_read_only(true))?
+        defer Connection.close(move reader)
+
+        let _ = writer.query_bytes("CREATE TABLE t (x UInt8) ENGINE = Memory", .CSV)?
+        assert failure_code(reader, "INSERT INTO t VALUES (1)") == 164
+        let _ = writer.query_bytes("INSERT INTO t VALUES (1)", .CSV)?
+        assert reader.query_str("SELECT count() FROM t", .CSV)? == "1\n"
+    }
+}
+
+test "settings given at connect apply to that connection only" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let tuned = db.connect_with(ConnectOptions.default()
+            .with_setting("max_block_size", "777")
+            .with_setting("max_threads", "3"))?
+        defer Connection.close(move tuned)
+        let plain = db.connect()?
+        defer Connection.close(move plain)
+
+        assert tuned.query_str("SELECT getSetting('max_block_size'), getSetting('max_threads')", .CSV)? == "777,3\n"
+        assert plain.query_str("SELECT getSetting('max_block_size')", .CSV)? != "777\n"
+    }
+}
+
+test "a setting value chDB rejects fails the connection, an unknown name does not" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        let .Some(e) = connect_failure(db, ConnectOptions.default().with_setting("max_threads", "banana")) else {
+            assert false
+            return
+        }
+        assert e.kind == ErrorKind.Connect
+
+        // chDB 26.12.0 ignores a setting it does not know.
+        assert connect_failure(db, ConnectOptions.default().with_setting("no_such_setting_xyz", "1")) is .None
+        // An unknown user is refused.
+        assert connect_failure(db, ConnectOptions.default().with_arg("--user=nobody_here")) is .Some(_)
+    }
+}
+
+test "a restricted connection cannot read local files" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rows.csv")?
+        std.sys.Fs.write_atomic(path, "1\n2\n3\n")?
+
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let open = db.connect()?
+        defer Connection.close(move open)
+        let restricted = db.connect_with(ConnectOptions.default().with_restricted_filesystem())?
+        defer Connection.close(move restricted)
+
+        let params = [Param.of("path", path)]
+        let sql = "SELECT count() FROM file({path:String}, 'CSV', 'x UInt8')"
+        let allowed = open.query_with_params(sql, .CSV, params)?
+        defer QueryResult.close(move allowed)
+        assert allowed.to_str()? == "3\n"
+
+        // 497 is ACCESS_DENIED.
+        let code: i32 = try {
+            let r = restricted.query_with_params(sql, .CSV, params)?
+            QueryResult.close(move r)
+            0
+        } catch { e => e.code }
+        assert code == 497
+        assert restricted.query_str("SELECT currentUser()", .TSV)? == "chdb_restricted_local_filesystem\n"
+        // Tables of the database are still within reach.
+        assert restricted.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+test "a result reports what was read and what was written" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE TABLE t (id UInt64, s String) ENGINE = MergeTree ORDER BY id", .CSV)?
+
+        let insert = conn.query("INSERT INTO t SELECT number, toString(number) FROM numbers(1000)", .CSV)?
+        defer QueryResult.close(move insert)
+        assert insert.rows_written() == 1000
+        assert insert.bytes_written() > 0
+        assert insert.rows_read() == 0
+        assert insert.len() == 0
+
+        let count = conn.query("SELECT count(), sum(id) FROM t WHERE id >= 0", .CSV)?
+        defer QueryResult.close(move count)
+        // One row comes back; a thousand were read to produce it.
+        assert count.rows_read() == 1
+        assert count.bytes_read() == 16
+        assert count.storage_rows_read() == 1000
+        assert count.storage_bytes_read() == 8000
+        assert count.rows_written() == 0
+        assert count.bytes_written() == 0
+        assert count.to_str()? == "1000,499500\n"
+    }
+}
+
+test "the engine version is a dotted number and differs from the library version" {
+    provide { Sys } {
+        let engine = engine_version()
+        let parts = std.text.split(engine, ".")
+        assert parts.len() == 4
+        for p in parts {
+            let _ = std.num.parse_u64(p)?
+        }
+        // The library and the engine are versioned separately.
+        assert engine != version()
+
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        assert conn.query_str("SELECT version()", .TSV)? == "$engine\n"
+    }
+}
+
+@target(os: "linux")
+test "by default chDB's signal handlers are not installed" {
+    provide { Sys, std.sys.Host } {
+        let before = caught_signals()?
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+
+        let after = caught_signals()?
+        assert after & CHDB_ONLY_SIGNALS == 0
+        // SIGSEGV (11) is still caught, by the Blood runtime's crash reporter.
+        assert after & 1024 == before & 1024
+    }
+}
+
+// This test changes the signal handlers of the process it runs in and cannot
+// put the Blood runtime's handlers back: see `reset_signal_handlers`.
+@target(os: "linux") @tag("process_signals")
+test "chDB's signal handlers can be asked for and removed again" {
+    provide { Sys, std.sys.Host } {
+        {
+            let db = Database.open_with(OpenOptions.memory().with_engine_signal_handlers(true))?
+            defer Database.close(move db)
+            let with_handlers = caught_signals()?
+            assert with_handlers & CHDB_ONLY_SIGNALS == CHDB_ONLY_SIGNALS
+        }
+        reset_signal_handlers()
+        let after_reset = caught_signals()?
+        assert after_reset & CHDB_ONLY_SIGNALS == 0
+    }
+}

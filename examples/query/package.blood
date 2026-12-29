@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+Package {
+    name: "query"
+    version: "0.1.0"
+    entry: "query.main"
+    // Stdout and stderr, and the environment for the command line.
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "chdb", allow_ffi: true }]
+}

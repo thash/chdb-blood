@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Closing the connection while an INSERT on it is still open.
+//
+// expect: live_view
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    let ins = conn.insert_stream("INSERT INTO t", .CSV)?
+    chdb.Connection.close(move conn)
+    ins.append("1\n")?
+    chdb.InsertStream.close(move ins)
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

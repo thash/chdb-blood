@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// An interrupter that is taken and never given back.
+//
+// expect: linear_not_consumed
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    defer chdb.Connection.close(move conn)
+    let stop = conn.interrupter()
+    stop.interrupt()
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

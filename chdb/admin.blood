@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Backup and restore of a database, and asking chDB what a statement would
+/// do without running it.
+namespace chdb
+
+/// Writes a full backup of `database` to the archive `file_path`.
+///
+/// The name and the path go to chDB as arguments, not as SQL: chDB quotes
+/// each one itself, so a name with a backtick or a path with an apostrophe is
+/// backed up like any other.
+///
+/// The path has to be absolute, in a directory that exists, and inside the
+/// directory the engine was started with (`OpenOptions.with_backup_dir`).
+/// Give it an archive extension: `.zip`, `.tar`, `.tar.gz` and `.tzst` each
+/// make one file. For any other name chDB 26.12.0 writes a directory, which
+/// `restore_database` then refuses, although the SQL statement
+/// `RESTORE DATABASE ... FROM File(...)` reads it.
+///
+/// An archive that already exists is never overwritten; the call fails with
+/// code 598 instead. When a backup fails, chDB 26.12.0 removes the directory
+/// the archive was to go in if nothing else is in it, even when that is the
+/// backup directory itself; the next backup then fails until the directory is
+/// created again.
+pub fn Connection.backup_database(conn: Connection, database: str, file_path: str) needs { Sys } fails { Error } {
+    finished(Sys.backup_database_n(ConnHandle { raw: conn.raw }, database, file_path, .None, std.ffi.CSize.from_u64(0)))?
+}
+
+/// Writes a backup of `database` to `file_path` that holds only what changed
+/// since the backup at `base_file_path`.
+///
+/// The new archive records the base by the path given here. Restoring it
+/// needs the base at that same path, so an archive that will be moved to
+/// another machine is better made as a full backup.
+pub fn Connection.backup_database_incremental(conn: Connection, database: str, file_path: str, base_file_path: str) needs { Sys } fails { Error } {
+    let base_len = std.ffi.CSize.from_u64(base_file_path.len())
+    finished(Sys.backup_database_n(ConnHandle { raw: conn.raw }, database, file_path, .Some(base_file_path), base_len))?
+}
+
+/// Restores `database` from the archive `file_path`. `database` is the name
+/// the database had when it was backed up, and it comes back under that name;
+/// if it does not exist it is created.
+///
+/// Tables that already hold data are not replaced: the restore fails with
+/// code 608. Restore into a database that does not have the archive's tables,
+/// or drop them first. The connection's current database stays what it was.
+///
+/// The archive has to be a single file; see `backup_database`.
+pub fn Connection.restore_database(conn: Connection, database: str, file_path: str) needs { Sys } fails { Error } {
+    finished(Sys.restore_database_n(ConnHandle { raw: conn.raw }, database, file_path))?
+}
+
+// Releases the result of a backup or restore and raises the error it carries.
+// What it prints on success (an id and "BACKUP_CREATED" or "RESTORED") says
+// nothing the absence of an error does not.
+priv fn finished(returned: Option<ResultHandle>) needs { Sys } fails { Error } {
+    let result = checked(returned)?
+    QueryResult.close(move result)
+}
+
+/// What a statement does to state that outlives it, as chDB's parser sees it.
+@derive(Copy, Eq, Show)
+pub enum QueryClass {
+    /// SELECT, SHOW, DESCRIBE, EXPLAIN and the like: leaves no trace.
+    ReadOnly
+    /// INSERT, CREATE, ALTER, DROP and the like: changes a database, and a
+    /// backup of that database carries the change.
+    Mutating
+    /// CREATE FUNCTION, CREATE USER, named collections and the like: a
+    /// lasting change that lives beside the databases, so that no backup of a
+    /// database carries it.
+    MutatingGlobal
+    /// SET, USE, SYSTEM, BACKUP, RESTORE and statements that write outside the
+    /// engine (INTO OUTFILE, INSERT INTO FUNCTION): scoped to the session, or
+    /// not something to replay.
+    Control
+    /// The text did not parse, or is a statement this chDB does not classify.
+    /// Code that decides by the class should treat this as a refusal.
+    Unknown
+}
+
+/// What `Connection.classify_query` reports about a piece of SQL.
+@derive(Copy, Eq, Show)
+pub struct QueryAnalysis {
+    /// The class of the statement. For several statements, the most
+    /// restricted class among them.
+    class: QueryClass
+    /// How many statements the text holds; 0 if it is empty or did not parse.
+    statement_count: u32
+    /// The text carries a credential, such as a password or an access key.
+    /// Never set when the class is `Unknown`.
+    has_secrets: bool
+    /// Every lasting write lands in the database named as the target. Only
+    /// set by `classify_query_for`, and only when chDB can prove it; a
+    /// statement that writes nothing counts as proven.
+    writes_only_target_database: bool
+    /// The statement creates, drops or renames a database.
+    changes_database_lifecycle: bool
+}
+
+/// Says what `sql` would do, without running it. chDB parses the text with
+/// the connection's own parser and settings and changes nothing.
+///
+/// Text that does not parse is not an error here: it is reported as
+/// `QueryClass.Unknown` with a count of 0.
+pub fn Connection.classify_query(conn: Connection, sql: str) -> QueryAnalysis needs { Sys } fails { Error } {
+    classify(conn, sql, .None)?
+}
+
+/// As `classify_query`, and also judges whether every lasting write of `sql`
+/// lands in `target_database` (`writes_only_target_database`). A table name
+/// without a database is resolved through the connection's current database.
+pub fn Connection.classify_query_for(conn: Connection, sql: str, target_database: str) -> QueryAnalysis needs { Sys } fails { Error } {
+    classify(conn, sql, .Some(target_database))?
+}
+
+// The values of chdb_query_class and chdb_query_analysis_flag in chdb.h.
+priv const CLASS_READ_ONLY: u32 = 0
+priv const CLASS_MUTATING: u32 = 1
+priv const CLASS_MUTATING_GLOBAL: u32 = 2
+priv const CLASS_CONTROL: u32 = 3
+priv const FLAG_HAS_SECRETS: u32 = 1
+priv const FLAG_WRITES_ONLY_TARGET_DATABASE: u32 = 2
+priv const FLAG_CHANGES_DATABASE_LIFECYCLE: u32 = 4
+
+priv fn classify(conn: Connection, sql: str, target: Option<view str>) -> QueryAnalysis needs { Sys } fails { Error } {
+    // chDB writes only the fields that fit in the size it is told, which is
+    // how a newer chDB stays compatible with this struct. Everything starts
+    // out as "nothing known".
+    let raw = RawQueryAnalysis {
+        struct_size: std.mem.size_of<RawQueryAnalysis>().to_u32(),
+        statement_count: 0,
+        flags: 0,
+        query_class: 4,
+    }
+    let state = if target is .Some(name) {
+        Sys.classify_query_n(ConnHandle { raw: conn.raw }, sql, .Some(name), std.ffi.CSize.from_u64(name.len()), mut raw)
+    } else {
+        Sys.classify_query_n(ConnHandle { raw: conn.raw }, sql, .None, std.ffi.CSize.from_u64(0), mut raw)
+    }
+    if state != 0 {
+        // The statement is left out of the message on purpose: this function
+        // is what tells whether the text holds a credential.
+        fail Error { kind: .Query, code: 0, message: "chDB could not analyse the statement (state $state)" }
+    }
+    let class: QueryClass = if raw.query_class == CLASS_READ_ONLY {
+        .ReadOnly
+    } else if raw.query_class == CLASS_MUTATING {
+        .Mutating
+    } else if raw.query_class == CLASS_MUTATING_GLOBAL {
+        .MutatingGlobal
+    } else if raw.query_class == CLASS_CONTROL {
+        .Control
+    } else {
+        // Also a class that a later chDB adds: an answer this package does
+        // not know is as unproven as text that did not parse.
+        .Unknown
+    }
+    QueryAnalysis {
+        class,
+        statement_count: raw.statement_count,
+        has_secrets: raw.flags & FLAG_HAS_SECRETS != 0,
+        writes_only_target_database: raw.flags & FLAG_WRITES_ONLY_TARGET_DATABASE != 0,
+        changes_database_lifecycle: raw.flags & FLAG_CHANGES_DATABASE_LIFECYCLE != 0,
+    }
+}

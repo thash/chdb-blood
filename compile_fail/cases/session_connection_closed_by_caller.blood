@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Closing the connection a session lends. The session owns it and closes
+// it; the caller only borrows it.
+//
+// expect: type_mismatch
+namespace misuse
+
+fn run() needs { chdb.Sys, std.sys.Fs, std.sys.Env } fails { chdb.Error } {
+    let session = chdb.session.Session.temporary()?
+    defer chdb.session.Session.close(move session)
+    let conn = session.connection()
+    chdb.Connection.close(move conn)
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys, std.sys.Host } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

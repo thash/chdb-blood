@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// A scratch database: on disk, so that it can hold more than memory and use
+/// every table engine, and gone when the work is done.
+///
+/// ```blood
+/// let session = chdb.session.Session.temporary()?
+/// defer chdb.session.Session.close(move session)
+/// let conn = session.connection()
+/// conn.query_bytes("CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id", .CSV)?
+/// ```
+///
+/// A `Session` is a `chdb.Database` in a new directory, one connection to it,
+/// and the duty to remove the directory. To keep the data, open the directory
+/// with `chdb.Database.open` instead; a session is for data that should not
+/// outlive it.
+namespace chdb.session
+
+/// A database in a temporary directory of its own, with a connection to it.
+/// Close it with `chdb.session.Session.close(move session)`, which removes
+/// the directory and everything in it.
+pub linear struct Session {
+    priv db: chdb.Database
+    priv conn: chdb.Connection
+    // Blood's own temporary-directory handle does the removing. It refuses
+    // to delete anything but the directory it made: the path has to be the
+    // one it created, under the root it was created in, and not replaced by
+    // a link since. Deleting a tree is the one destructive thing this
+    // project does, so it is left to the code that was written to be careful
+    // about it.
+    priv dir: std.r#test.TempDir
+}
+
+/// A session in a new directory under the system's temporary directory
+/// (`TMPDIR`, or `/tmp`).
+pub fn Session.temporary() -> Session needs { chdb.Sys, std.sys.Fs, std.sys.Env } fails { chdb.Error } {
+    let dir = try { std.r#test.TempDir.with_prefix("chdb")? } catch {
+        std.sys.IoError { .. } => { fail no_directory("the system's temporary directory") }
+    }
+    open_in(move dir)?
+}
+
+/// A session in a new directory under `base`, which has to exist. Use this
+/// to put the data on a particular disk.
+pub fn Session.temporary_in(base: str) -> Session needs { chdb.Sys, std.sys.Fs } fails { chdb.Error } {
+    let dir = try { std.r#test.TempDir.new_in(base, "chdb")? } catch {
+        std.sys.IoError { .. } => { fail no_directory("`$base`") }
+    }
+    open_in(move dir)?
+}
+
+priv fn no_directory(place: str) -> chdb.Error {
+    chdb.Error { kind: .Open, code: 0, message: "could not create a directory for the session in $place" }
+}
+
+// Opens the database in `dir`. If chDB refuses, the directory is removed
+// again, so that a failed start leaves nothing behind.
+priv fn open_in(move dir: std.r#test.TempDir) -> Session needs { chdb.Sys, std.sys.Fs } fails { chdb.Error } {
+    let db = try { chdb.Database.open(dir.path())? } catch { e => {
+        std.r#test.TempDir.close_quiet(move dir)
+        fail e
+    } }
+    let conn = try { db.connect()? } catch { e => {
+        chdb.Database.close(move db)
+        std.r#test.TempDir.close_quiet(move dir)
+        fail e
+    } }
+    Session { db, conn, dir }
+}
+
+/// The session's connection.
+///
+/// There is one, and the database itself is not handed out. A connection is
+/// a value of its own that could be kept open past `close`, and chDB would
+/// then go on using files in a directory that has just been removed. One
+/// connection that the session owns cannot outlive it. A program that needs
+/// several connections manages a directory itself and uses
+/// `chdb.Database.open`.
+pub fn Session.connection(s: Session) -> view chdb.Connection { s.conn }
+
+/// The directory the session's data is in.
+pub fn Session.path(s: Session) -> str { s.dir.path() }
+
+/// Closes the connection and the database and removes the directory with
+/// everything in it.
+///
+/// A directory that cannot be removed is left behind without an error, so
+/// that this can run in a `defer`; `close_checked` reports it.
+pub fn Session.close(move s: Session) needs { chdb.Sys, std.sys.Fs } {
+    let Session { db, conn, dir } = move s
+    chdb.Connection.close(move conn)
+    chdb.Database.close(move db)
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+/// As `close`, and fails if the directory could not be removed. The session
+/// is closed either way.
+pub fn Session.close_checked(move s: Session) needs { chdb.Sys, std.sys.Fs } fails { std.sys.IoError } {
+    let Session { db, conn, dir } = move s
+    chdb.Connection.close(move conn)
+    chdb.Database.close(move db)
+    std.r#test.TempDir.close(move dir)?
+}
+
+/// Closes the connection and the database and keeps the directory, whose
+/// path is returned. `chdb.Database.open` opens it again.
+pub fn Session.keep(move s: Session) -> str needs { chdb.Sys } {
+    let Session { db, conn, dir } = move s
+    chdb.Connection.close(move conn)
+    chdb.Database.close(move db)
+    std.r#test.TempDir.keep(move dir)
+}

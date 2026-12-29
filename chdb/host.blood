@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tables made of Blood values, which SQL reads by name.
+///
+/// ```blood
+/// let table = chdb.HostTable.new()
+///     .with_column("id", chdb.ColumnValues.of(ids))
+///     .with_column("name", chdb.ColumnValues.of(names))
+///     .with_typed_column("amount", "Decimal(18, 2)", chdb.ColumnValues.of(amounts))
+/// conn.register_table("people", table)?
+/// let rows = conn.query_as<Row>("SELECT ... FROM people JOIN orders USING (id)")?
+/// conn.unregister_table("people")?
+/// ```
+///
+/// The values go to chDB as columns, without being written out as text and
+/// parsed again, which is what makes this quicker than an INSERT for data
+/// that is only needed for a few queries.
+///
+/// chDB reads a registered table in place, on its own threads, until the
+/// table is dropped. Blood cannot lend it a buffer for that long: a Blood
+/// buffer has no address that stays put. So `register_table` copies the
+/// columns into one block of C memory and hands chDB the block together with
+/// the function that frees it. The table is a snapshot: changing the Blood
+/// values afterwards changes nothing in it.
+namespace chdb
+
+// The values of chdb_layout, chdb_null_encoding and chdb_time_unit in chdb.h
+// that a host table uses.
+priv const HOST_LAYOUT_STRING_OFFSETS: u32 = 14
+priv const HOST_NULLS_NONE: u32 = 0
+priv const HOST_NULLS_VALIDITY_BITS: u32 = 2
+priv const HOST_TIME_NONE: u32 = 0
+priv const HOST_TIME_DAYS: u32 = 1
+priv const HOST_TIME_NANOSECONDS: u32 = 5
+// sizeof(chdb_column_source).
+priv const COLUMN_SOURCE_BYTES: u64 = 128
+
+priv struct HostColumn {
+    name: str
+    // The ClickHouse type the caller asked for, if any.
+    type_name: Option<str>
+    values: ColumnValues
+}
+
+/// A table to register: named columns of equal length.
+pub struct HostTable {
+    priv columns: Vec<HostColumn>
+}
+
+/// A table without columns yet.
+pub fn HostTable.new() -> HostTable {
+    HostTable { columns: Vec.new() }
+}
+
+/// Adds a column. Its ClickHouse type follows from the Blood type of the
+/// values: `Int8` to `UInt64`, `Float32`, `Float64`, `Bool`, `String` (for
+/// `str` and `Bytes`), `Date32` for `std.time.Date`, `DateTime64(9, 'UTC')`
+/// for `std.time.Timestamp`, and `Nullable` of those for an `Option`. A
+/// `decimal.Decimal` column has to say its type: use `with_typed_column`.
+pub fn HostTable.with_column(move t: HostTable, name: str, move values: ColumnValues) -> HostTable {
+    let HostTable { columns } = move t
+    columns.push(HostColumn { name: name.clone(), type_name: .None, values })
+    HostTable { columns }
+}
+
+/// Adds a column as the ClickHouse type `type_name`. chDB converts each
+/// value to it as CAST does, except that a value which does not fit is an
+/// error: `"Decimal(18, 2)"` for decimals, `"Date"` for dates that fit one,
+/// `"DateTime('Asia/Tokyo')"` for instants, `"LowCardinality(String)"` for
+/// text with few distinct values. For values of an `Option`, write the type
+/// without `Nullable`; it is added.
+pub fn HostTable.with_typed_column(move t: HostTable, name: str, type_name: str, move values: ColumnValues) -> HostTable {
+    let HostTable { columns } = move t
+    columns.push(HostColumn { name: name.clone(), type_name: .Some(type_name.clone()), values })
+    HostTable { columns }
+}
+
+/// Number of columns.
+pub fn HostTable.column_count(t: HostTable) -> u64 { t.columns.len() }
+
+/// Number of rows: that of the first column, or 0 without columns.
+pub fn HostTable.row_count(t: HostTable) -> u64 {
+    if t.columns.is_empty() { 0 } else { t.columns[0].values.rows }
+}
+
+/// Makes `table` readable as `name` by the statements of this connection,
+/// like a temporary table; other connections do not see it. It can be read
+/// any number of times, also several times in one statement, until
+/// `unregister_table`, `DROP TABLE name`, or the connection closes.
+///
+/// Like a temporary table, it hides a table of the same name in the current
+/// database from statements that do not name the database, and its rows come
+/// back in no particular order unless the statement sorts them.
+///
+/// `table` is copied; it can be changed, dropped or registered again under
+/// another name afterwards.
+pub fn Connection.register_table(conn: Connection, name: str, table: HostTable) needs { Sys } fails { Error } {
+    if table.columns.is_empty() {
+        fail Error { kind: .Argument, code: 0, message: "a table to register needs at least one column" }
+    }
+    let rows = table.columns[0].values.rows
+    for c in table.columns {
+        if c.values.rows != rows {
+            fail Error { kind: .Argument, code: 0, message: "column `${c.name}` has ${c.values.rows} rows where `${table.columns[0].name}` has $rows" }
+        }
+        // The same check as for the result of a scalar function: chDB reads
+        // these buffers by the kind's width and cannot tell if they are short.
+        check_buffers(c.values)?
+    }
+
+    // One block holds everything chDB is given: the array of descriptor
+    // addresses, the descriptors, and each column's name, type, NULL bits,
+    // offsets and values. One block, so that releasing the table is one
+    // call to free, which is the function chDB gets for that.
+    let count = table.columns.len()
+    let pointers_at: u64 = 0
+    let descriptors_at = pointers_at + count * 8
+    let cursor = descriptors_at + count * COLUMN_SOURCE_BYTES
+    let plans: Vec<ColumnPlan> = Vec.with_capacity(count)
+    for c in table.columns {
+        let plan = plan_column(c, cursor)?
+        cursor = plan.end
+        plans.push(plan)
+    }
+    // A few spare bytes, so that the address of an empty last buffer is
+    // still inside the block.
+    let total = cursor + 8
+    let .Some(block) = Sys.malloc(std.ffi.CSize.from_u64(total)) else {
+        fail Error { kind: .Argument, code: 0, message: "out of memory for the table `$name`" }
+    }
+    let addresses: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        addresses.push(block.raw + descriptors_at + i * COLUMN_SOURCE_BYTES)
+        write_column(block, descriptors_at + i * COLUMN_SOURCE_BYTES, table.columns[i], plans[i])
+    }
+    let _ = Sys.store_words(Address { raw: block.raw + pointers_at }, addresses, std.ffi.CSize.from_u64(count * 8))
+
+    let returned = provide { std.mem.Arena } {
+        let c_name = try { c_text(name, "the table name")? } catch { e => {
+            Sys.free(block)
+            fail e
+        } }
+        Sys.register_table(ConnHandle { raw: conn.raw }, c_name, Address { raw: block.raw + pointers_at }, std.ffi.CSize.from_u64(count), rows, block, Sys.free_address())
+    }
+    // chdb.h: on failure nothing is registered and destroy is not called, so
+    // the block is still this side's to free. On success it is chDB's, which
+    // frees it once the table is gone and no statement reads it anymore.
+    let refusal: Option<Error> = try { finished(returned)?; .None } catch { e => .Some(e) }
+    if refusal is .Some(e) {
+        Sys.free(block)
+        fail e
+    }
+}
+
+/// Drops a table registered with `register_table`. Statements that are
+/// reading it finish first. A name that is not a registered table of this
+/// connection is an error.
+pub fn Connection.unregister_table(conn: Connection, name: str) needs { Sys } fails { Error } {
+    let returned = provide { std.mem.Arena } {
+        Sys.unregister_table(ConnHandle { raw: conn.raw }, c_text(name, "the table name")?)
+    }
+    finished(returned)?
+}
+
+// Where the parts of one column go in the block, and what its descriptor
+// says. Offsets are from the start of the block.
+priv struct ColumnPlan {
+    name_at: u64
+    // The type chDB is told, "" for the layout's own.
+    type_name: str
+    type_at: u64
+    nulls_at: u64
+    nulls_len: u64
+    offsets_at: u64
+    values_at: u64
+    layout: u32
+    time_unit: u32
+    // Where the next column starts.
+    end: u64
+}
+
+// Rounds `n` up to a multiple of 8, which is what chDB wants of the address
+// of every buffer of fixed-width values.
+priv fn aligned(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+priv fn plan_column(c: HostColumn, start: u64) -> ColumnPlan fails { Error } {
+    let v = c.values
+    let own_type = host_type(v.kind)
+    let type_name = if c.type_name is .Some(asked) {
+        asked.clone()
+    } else if v.kind == ValueKind.Decimal {
+        fail Error { kind: .Argument, code: 0, message: "column `${c.name}` holds decimals and needs its ClickHouse type: use with_typed_column, with a type such as Decimal(18, 2)" }
+    } else {
+        own_type
+    }
+    // chDB wants a type that is given beside NULL marks to be Nullable.
+    if v.nullable && !type_name.is_empty() && !std.text.starts_with(type_name, "Nullable(") && !std.text.starts_with(type_name, "LowCardinality(Nullable(") {
+        type_name = "Nullable($type_name)"
+    }
+    let width = bytes_per_value(v.kind)
+    let name_at = start
+    let type_at = name_at + c.name.len() + 1
+    let nulls_at = aligned(type_at + type_name.len() + 1)
+    // A column that can be NULL always carries its bits, so that its type is
+    // Nullable whether or not one of these values is NULL.
+    let nulls_len = if v.nullable { (v.rows + 7) / 8 } else { 0 }
+    let offsets_at = aligned(nulls_at + nulls_len)
+    let offsets_len = if width == 0 { (v.rows + 1) * 8 } else { 0 }
+    let values_at = offsets_at + offsets_len
+    ColumnPlan {
+        name_at,
+        type_name,
+        type_at,
+        nulls_at,
+        nulls_len,
+        offsets_at,
+        values_at,
+        layout: host_layout(v.kind),
+        time_unit: host_time_unit(v.kind),
+        end: aligned(values_at + v.data.len()),
+    }
+}
+
+// Copies one column into `block` as `plan` says, and writes its descriptor
+// at `descriptor_at`.
+priv fn write_column(block: CBlock, descriptor_at: u64, c: HostColumn, plan: ColumnPlan) needs { Sys } {
+    let v = c.values
+    store_text(block, plan.name_at, c.name)
+    store_text(block, plan.type_at, plan.type_name)
+    if plan.nulls_len > 0 {
+        // Arrow's validity bits, which is one of the encodings chDB reads:
+        // 1 for a value. Without a NULL among the values there are no bits
+        // yet, and all of them are 1.
+        let bits = std.bytes.Bytes.new()
+        if v.null_count > 0 {
+            bits.push_bytes(v.validity.view_of())
+        } else {
+            bits.resize(plan.nulls_len, 255)
+        }
+        let _ = Sys.store_bytes(Address { raw: block.raw + plan.nulls_at }, bits.view_of(), std.ffi.CSize.from_u64(plan.nulls_len))
+    }
+    let with_offsets = plan.layout == HOST_LAYOUT_STRING_OFFSETS
+    if with_offsets {
+        // chDB reads 64-bit offsets; `ColumnValues` keeps the 32-bit ones Arrow reads.
+        let wide: Vec<u64> = Vec.with_capacity(v.rows + 1)
+        for i in 0..(v.rows + 1) {
+            wide.push(std.bytes.load_u32_le(v.offsets.view_of(), i * 4).to_u64())
+        }
+        let _ = Sys.store_words(Address { raw: block.raw + plan.offsets_at }, wide, std.ffi.CSize.from_u64((v.rows + 1) * 8))
+    }
+    if !v.data.is_empty() {
+        let _ = Sys.store_bytes(Address { raw: block.raw + plan.values_at }, v.data.view_of(), std.ffi.CSize.from_u64(v.data.len()))
+    }
+    let source = RawColumnSource {
+        struct_size: COLUMN_SOURCE_BYTES,
+        name: block.raw + plan.name_at,
+        type_name: if plan.type_name.is_empty() { 0 } else { block.raw + plan.type_at },
+        values: block.raw + plan.values_at,
+        offsets: if with_offsets { block.raw + plan.offsets_at } else { 0 },
+        lengths: 0,
+        nulls: if plan.nulls_len > 0 { block.raw + plan.nulls_at } else { 0 },
+        dictionary: 0,
+        null_bit_offset: 0,
+        null_sentinel: 0,
+        epoch_offset: 0,
+        code_base: 0,
+        dictionary_size: 0,
+        layout: plan.layout,
+        value_width: 0,
+        null_encoding: if plan.nulls_len > 0 { HOST_NULLS_VALIDITY_BITS } else { HOST_NULLS_NONE },
+        time_unit: plan.time_unit,
+        code_layout: 0,
+        reserved: 0,
+    }
+    let _ = Sys.store_column_source(Address { raw: block.raw + descriptor_at }, source, std.ffi.CSize.from_u64(COLUMN_SOURCE_BYTES))
+}
+
+// Writes `text` and a terminating NUL at `at` in `block`.
+priv fn store_text(block: CBlock, at: u64, text: str) needs { Sys } {
+    let terminated = std.bytes.Bytes.new()
+    terminated.push_str(text)
+    terminated.push_byte(0)
+    let _ = Sys.store_bytes(Address { raw: block.raw + at }, terminated.view_of(), std.ffi.CSize.from_u64(terminated.len()))
+}
+
+// The chdb_layout of values of `kind`.
+priv fn host_layout(kind: ValueKind) -> u32 {
+    match kind {
+        .Int8 => 1
+        .Int16 => 2
+        .Int32 => 3
+        .Int64 => 4
+        .UInt8 => 5
+        .UInt16 => 6
+        .UInt32 => 7
+        .UInt64 => 8
+        .Float32 => 9
+        .Float64 => 10
+        .Bool => 11
+        .Text => HOST_LAYOUT_STRING_OFFSETS
+        .Bytes => HOST_LAYOUT_STRING_OFFSETS
+        .Decimal => HOST_LAYOUT_STRING_OFFSETS
+        // Counts of days and of nanoseconds, which the type and the time
+        // unit below turn into dates and instants.
+        .Date => 3
+        .Timestamp => 4
+    }
+}
+
+// The ClickHouse type to ask for when the caller names none: "" where the
+// layout's own type is the right one.
+priv fn host_type(kind: ValueKind) -> str {
+    match kind {
+        .Date => "Date32"
+        .Timestamp => "DateTime64(9, 'UTC')"
+        _ => ""
+    }
+}
+
+priv fn host_time_unit(kind: ValueKind) -> u32 {
+    match kind {
+        .Date => HOST_TIME_DAYS
+        .Timestamp => HOST_TIME_NANOSECONDS
+        _ => HOST_TIME_NONE
+    }
+}

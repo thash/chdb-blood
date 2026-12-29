@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Running a statement and getting its output as bytes in a format.
+///
+/// A `QueryResult` holds a whole answer inside chDB until it is closed. The
+/// shortcuts `query_bytes` and `query_str` copy the output and close the
+/// result themselves. To get values instead of text, see table.blood.
+namespace chdb
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+/// A session on a database. Close it with `chdb.Connection.close(move conn)`.
+pub linear struct Connection {
+    priv raw: u64
+    // The same handle where `Interrupter`s can reach it, behind a lock;
+    // 0 once the connection is closed. See interrupt.blood.
+    priv interrupt: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+/// Runs `sql` and returns the result, with its output serialized in `format`
+/// (`.CSV`, `.JSONEachRow`, `.TSVRaw`, ...).
+///
+/// The result holds memory inside chDB until `chdb.QueryResult.close(move r)`.
+/// When the query fails, chDB's result is released here and the failure is
+/// raised as an `Error` that owns a copy of the message.
+pub fn Connection.query(conn: Connection, sql: str, format: Format) -> QueryResult needs { Sys } fails { Error } {
+    // `sql` and the format name cross as (pointer, length) pairs: no NUL
+    // terminator is needed, and a NUL byte inside `sql` is passed through.
+    let format_name = format.name()
+    checked(Sys.query_n(ConnHandle { raw: conn.raw }, sql, format_name))?
+}
+
+/// Runs `sql` with named parameters. Each `{name:Type}` placeholder in `sql`
+/// takes the value of the parameter with that name:
+///
+/// ```blood
+/// conn.query_with_params(
+///     "SELECT count() FROM file({path:String}, 'CSVWithNames')", .CSV,
+///     [chdb.Param.of("path", path)])?
+/// ```
+///
+/// chDB receives the values separately from the SQL text and parses each one
+/// as its declared type, so a value cannot change the meaning of the query.
+/// Use this for anything that comes from outside the program. `Param` says
+/// how each Blood type is bound.
+///
+/// A parameter name must not contain a NUL byte. A NUL inside a bound value
+/// is fine; `Param.of` escapes it.
+pub fn Connection.query_with_params(conn: Connection, sql: str, format: Format, params: [Param]) -> QueryResult needs { Sys } fails { Error } {
+    checked(result_handle(call_with_params(ConnHandle { raw: conn.raw }, sql, format.name(), params, .Query)?))?
+}
+
+// The C functions that take named parameters. All of them take the names and
+// the values the same way, so they share `call_with_params`.
+@derive(Copy)
+priv enum ParamCall {
+    Query
+    QueryStream
+    InsertStream
+    // A columnar query, which has no output format.
+    Columns
+}
+
+// Hands `sql` and `params` to chDB and starts the statement in the way `call`
+// names; `format` is the name of the format, unused for `.Columns`. Returns
+// the handle chDB gave back as a bare number, 0 for NULL, because the
+// functions return different handle types; the caller knows which one it
+// asked for.
+//
+// Every string crosses with its length, as for `query`, so the SQL may hold
+// any byte. Only the names and values pass through an arena as C strings,
+// which is the one way Blood gives out an address that can be stored in an
+// array; that is why a NUL byte in a name is refused here. (Values never have
+// one: `Param.of` writes it as an escape.)
+priv fn call_with_params(conn: ConnHandle, sql: str, format: str, params: [Param], call: ParamCall) -> u64 needs { Sys } fails { Error } {
+    // The copies live in this arena and are freed, all at once, when the
+    // block ends. chDB keeps none of them after the call returns.
+    provide { std.mem.Arena } {
+        // The addresses of the copies, one 64-bit slot each: what C sees as
+        // `const char * const *`, and their lengths as `const size_t *`.
+        let names: Vec<u64> = Vec.with_capacity(params.len())
+        let name_lens: Vec<u64> = Vec.with_capacity(params.len())
+        let values: Vec<u64> = Vec.with_capacity(params.len())
+        let value_lens: Vec<u64> = Vec.with_capacity(params.len())
+        for p in params {
+            let name = c_text(p.name, "a parameter name")?
+            let value = c_text(p.text, "a parameter value")?
+            names.push(name.as_ptr())
+            name_lens.push(name.len())
+            values.push(value.as_ptr())
+            value_lens.push(value.len())
+        }
+        let count = std.ffi.CSize.from_u64(params.len())
+        match call {
+            .Query => {
+                if Sys.query_with_params_n(conn, sql, format, names, name_lens, values, value_lens, count) is .Some(h) { h.raw } else { 0 }
+            }
+            .QueryStream => {
+                if Sys.stream_query_with_params_n(conn, sql, format, names, name_lens, values, value_lens, count) is .Some(h) { h.raw } else { 0 }
+            }
+            .InsertStream => {
+                if Sys.stream_insert_with_params_n(conn, sql, format, names, name_lens, values, value_lens, count) is .Some(h) { h.raw } else { 0 }
+            }
+            .Columns => {
+                if Sys.query_columns_with_params_n(conn, sql, names, name_lens, values, value_lens, count) is .Some(h) { h.raw } else { 0 }
+            }
+        }
+    }
+}
+
+// The result handle behind a number that `call_with_params` returned.
+priv fn result_handle(raw: u64) -> Option<ResultHandle> {
+    if raw == 0 { .None } else { .Some(ResultHandle { raw }) }
+}
+
+// Makes `out` hold exactly the output bytes of `handle`, reusing its storage.
+priv fn copy_output(handle: ResultHandle, mut out: std.bytes.Bytes) needs { Sys } {
+    let n = Sys.result_length(handle).to_u64()
+    // Shrinking drops the tail and growing zero-fills only the new part, so a
+    // buffer that is reused from chunk to chunk is rarely written twice.
+    out.resize(n, 0)
+    if n > 0 {
+        // chDB's buffer is not NUL-terminated and may contain NUL bytes, so the
+        // copy goes by length. With nothing to copy, the pointer is not read.
+        if Sys.result_buffer(handle) is .Some(src) {
+            let _ = Sys.memcpy(mut out.slice_mut(0, n), src, std.ffi.CSize.from_u64(n))
+        }
+    }
+}
+
+/// Runs `sql` and returns a copy of the whole output. chDB's result is
+/// released before this returns.
+pub fn Connection.query_bytes(conn: Connection, sql: str, format: Format) -> std.bytes.Bytes needs { Sys } fails { Error } {
+    let result = conn.query(sql, format)?
+    defer QueryResult.close(move result)
+    result.to_bytes()
+}
+
+/// Runs `sql` and returns the whole output as text.
+pub fn Connection.query_str(conn: Connection, sql: str, format: Format) -> str needs { Sys } fails { Error, std.Malformed } {
+    std.bytes.Bytes.into_str(move conn.query_bytes(sql, format)?)?
+}
+
+/// Closes the connection. `Interrupter`s taken from it stay valid and do
+/// nothing from now on.
+pub fn Connection.close(move conn: Connection) needs { Sys } {
+    let Connection { raw, interrupt } = move conn
+    // First, under the lock an interrupt holds while it calls chDB: after
+    // this no interrupter can find the handle, so none can use it once the
+    // next line has freed it.
+    std.sync.Shared.with_mutex(interrupt) { mut handle => handle = 0 }
+    // chdb_close_conn takes the address of the handle and clears it.
+    let slot: Option<ConnHandle> = .Some(ConnHandle { raw })
+    Sys.close_conn(mut slot)
+    std.sync.Shared.release_mutex(move interrupt)
+}
+
+// ---------------------------------------------------------------------------
+// Query results
+// ---------------------------------------------------------------------------
+
+/// The result of a successful query, still held inside chDB.
+/// Close it with `chdb.QueryResult.close(move result)`.
+pub linear struct QueryResult { priv raw: u64 }
+
+/// Size of the serialized output in bytes.
+pub fn QueryResult.len(result: QueryResult) -> u64 needs { Sys } {
+    Sys.result_length(ResultHandle { raw: result.raw }).to_u64()
+}
+
+/// Number of rows in the result set. `SELECT count() FROM t` reports 1 here
+/// and the size of `t` in `storage_rows_read`.
+pub fn QueryResult.rows_read(result: QueryResult) -> u64 needs { Sys } {
+    Sys.result_rows_read(ResultHandle { raw: result.raw })
+}
+
+/// Size of the result set in ClickHouse's in-memory representation, in bytes.
+/// This is not the size of the serialized output; that is `len`.
+pub fn QueryResult.bytes_read(result: QueryResult) -> u64 needs { Sys } {
+    Sys.result_bytes_read(ResultHandle { raw: result.raw })
+}
+
+/// Number of rows the query read from tables and table functions.
+pub fn QueryResult.storage_rows_read(result: QueryResult) -> u64 needs { Sys } {
+    Sys.result_storage_rows_read(ResultHandle { raw: result.raw })
+}
+
+/// Number of bytes the query read from tables and table functions.
+pub fn QueryResult.storage_bytes_read(result: QueryResult) -> u64 needs { Sys } {
+    Sys.result_storage_bytes_read(ResultHandle { raw: result.raw })
+}
+
+/// Number of rows an INSERT wrote, including rows that materialized views
+/// wrote because of it. 0 for a query that only reads.
+pub fn QueryResult.rows_written(result: QueryResult) -> u64 needs { Sys } {
+    Sys.result_rows_written(ResultHandle { raw: result.raw })
+}
+
+/// Number of bytes an INSERT wrote, counted as `rows_written` is.
+pub fn QueryResult.bytes_written(result: QueryResult) -> u64 needs { Sys } {
+    Sys.result_bytes_written(ResultHandle { raw: result.raw })
+}
+
+/// Time chDB spent on the query, in seconds.
+pub fn QueryResult.elapsed(result: QueryResult) -> f64 needs { Sys } {
+    Sys.result_elapsed(ResultHandle { raw: result.raw })
+}
+
+/// Copies the serialized output into a new buffer that Blood owns. The copy
+/// stays valid after the result is closed.
+pub fn QueryResult.to_bytes(result: QueryResult) -> std.bytes.Bytes needs { Sys } {
+    let handle = ResultHandle { raw: result.raw }
+    let n = Sys.result_length(handle).to_u64()
+    // Allocated at its final size in one step, which measured a little faster
+    // than growing an empty buffer.
+    let out = std.bytes.Bytes.zeroed(n)
+    if n > 0 {
+        if Sys.result_buffer(handle) is .Some(src) {
+            let _ = Sys.memcpy(mut out.slice_mut(0, n), src, std.ffi.CSize.from_u64(n))
+        }
+    }
+    out
+}
+
+/// Copies the serialized output into `out`, replacing what it held. A program
+/// that reads many large results can pass the same buffer each time and save
+/// the allocation: about a tenth of the time for 79 MB results when measured.
+pub fn QueryResult.read_into(result: QueryResult, mut out: std.bytes.Bytes) needs { Sys } {
+    copy_output(ResultHandle { raw: result.raw }, mut out)
+}
+
+/// Copies the serialized output as text. Fails if it is not valid UTF-8.
+pub fn QueryResult.to_str(result: QueryResult) -> str needs { Sys } fails { std.Malformed } {
+    std.bytes.Bytes.into_str(move result.to_bytes())?
+}
+
+/// Releases the result inside chDB.
+pub fn QueryResult.close(move result: QueryResult) needs { Sys } {
+    let QueryResult { raw } = move result
+    Sys.destroy_query_result(ResultHandle { raw })
+}

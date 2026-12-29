@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// A database closed twice.
+//
+// expect: use_after_move
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let db = chdb.Database.open_memory()?
+    chdb.Database.close(move db)
+    chdb.Database.close(move db)
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

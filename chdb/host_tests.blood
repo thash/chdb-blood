@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests of host.blood and values.blood. As in query_tests.blood, nothing here
+// calls chdb.shutdown().
+
+// What a statement gives as text, or the error it ended with, so that a
+// failed comparison shows what chDB said.
+priv fn host_shown(conn: Connection, sql: str) -> str needs { Sys } {
+    try { conn.query_str(sql, .TSV)? } catch {
+        Error { code, message, .. } => "error $code: $message"
+        std.Malformed { .. } => "error: not UTF-8"
+    }
+}
+
+// The message `register_table` fails with, or "" if it succeeds.
+priv fn register_refusal(conn: Connection, name: str, table: HostTable) -> str needs { Sys } {
+    try { conn.register_table(name, table)?; "" } catch { e => e.message }
+}
+
+test "columns of every Blood type are read back as the values they were" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let a: Vec<i8> = [-128, 0, 127]
+        let b: Vec<i16> = [-32768, 0, 32767]
+        let c: Vec<i32> = [-2147483648, 0, 2147483647]
+        let d: Vec<i64> = [-9223372036854775807 - 1, 0, 9223372036854775807]
+        let e: Vec<u8> = [0, 1, 255]
+        let f: Vec<u16> = [0, 1, 65535]
+        let g: Vec<u32> = [0, 1, 4294967295]
+        let h: Vec<u64> = [0, 1, 18446744073709551615]
+        let i: Vec<f32> = [0.25, -1.5, 3.0]
+        let j: Vec<f64> = [0.125, -2.5, 1e300]
+        let k: Vec<bool> = [true, false, true]
+        let l: Vec<str> = ["", "日本語 'quoted'\ttab", "plain"]
+        let m: Vec<std.bytes.Bytes> = Vec.new()
+        for n in 0..3 {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_byte(255)
+            bytes.push_byte(0)
+            bytes.push_byte(n.to_u8())
+            m.push(bytes)
+        }
+        let n: Vec<std.time.Date> = [std.time.date(1900, 1, 1)?, std.time.date(1970, 1, 1)?, std.time.date(2026, 12, 30)?]
+        let o: Vec<std.time.Timestamp> = [std.time.Timestamp { ns: -1 }, std.time.Timestamp { ns: 0 }, std.time.Timestamp { ns: 1798588799123456789 }]
+
+        let table = HostTable.new()
+            .with_column("a", ColumnValues.of(a))
+            .with_column("b", ColumnValues.of(b))
+            .with_column("c", ColumnValues.of(c))
+            .with_column("d", ColumnValues.of(d))
+            .with_column("e", ColumnValues.of(e))
+            .with_column("f", ColumnValues.of(f))
+            .with_column("g", ColumnValues.of(g))
+            .with_column("h", ColumnValues.of(h))
+            .with_column("i", ColumnValues.of(i))
+            .with_column("j", ColumnValues.of(j))
+            .with_column("k", ColumnValues.of(k))
+            .with_column("l", ColumnValues.of(l))
+            .with_column("m", ColumnValues.of(m))
+            .with_column("n", ColumnValues.of(n))
+            .with_column("o", ColumnValues.of(o))
+        assert table.column_count() == 15
+        assert table.row_count() == 3
+        conn.register_table("every", table)?
+
+        assert host_shown(conn, "SELECT toTypeName(a), toTypeName(b), toTypeName(c), toTypeName(d), toTypeName(e), toTypeName(f), toTypeName(g), toTypeName(h), toTypeName(i), toTypeName(j), toTypeName(k), toTypeName(l), toTypeName(m), toTypeName(n), toTypeName(o) FROM every LIMIT 1")
+            == "Int8\tInt16\tInt32\tInt64\tUInt8\tUInt16\tUInt32\tUInt64\tFloat32\tFloat64\tBool\tString\tString\tDate32\tDateTime64(9, \\'UTC\\')\n"
+        // Rows come back in no promised order, so every read sorts by `a`.
+        assert host_shown(conn, "SELECT a, b, c, d FROM every ORDER BY a")
+            == "-128\t-32768\t-2147483648\t-9223372036854775808\n0\t0\t0\t0\n127\t32767\t2147483647\t9223372036854775807\n"
+        assert host_shown(conn, "SELECT e, f, g, h FROM every ORDER BY a")
+            == "0\t0\t0\t0\n1\t1\t1\t1\n255\t65535\t4294967295\t18446744073709551615\n"
+        assert host_shown(conn, "SELECT i, j, k FROM every ORDER BY a") == "0.25\t0.125\ttrue\n-1.5\t-2.5\tfalse\n3\t1e300\ttrue\n"
+        assert host_shown(conn, "SELECT hex(l), hex(m) FROM every ORDER BY a")
+            == "\tFF0000\n${std.enc.hex_str_in(l[1], .Upper)}\tFF0001\n${std.enc.hex_str_in(l[2], .Upper)}\tFF0002\n"
+        assert host_shown(conn, "SELECT n, o FROM every ORDER BY a")
+            == "1900-01-01\t1969-12-31 23:59:59.999999999\n1970-01-01\t1970-01-01 00:00:00.000000000\n2026-12-30\t2026-12-29 23:59:59.123456789\n"
+
+        // And typed again on the way back.
+        let back = conn.query_table("SELECT d, l, n, o FROM every ORDER BY a")?
+        assert back.get<i64>(0, 2)? == 9223372036854775807
+        assert back.get<str>(1, 1)? == l[1]
+        assert back.get<std.time.Date>(2, 0)? == n[0]
+        assert back.get<std.time.Timestamp>(3, 2)?.ns == 1798588799123456789
+    }
+}
+
+test "an Option column is Nullable, with or without a NULL in it" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let numbers: Vec<Option<i64>> = [.Some(1), .None, .Some(3), .None, .Some(5), .Some(6), .Some(7), .Some(8), .None, .Some(10)]
+        let words: Vec<Option<str>> = [.None, .Some("b"), .Some(""), .Some("d"), .None, .Some("f"), .Some("g"), .Some("h"), .Some("i"), .None]
+        let days: Vec<Option<std.time.Date>> = [.Some(std.time.date(2026, 1, 1)?), .None, .None, .None, .None, .None, .None, .None, .None, .Some(std.time.date(2026, 1, 10)?)]
+        let all_there: Vec<Option<u8>> = [.Some(0), .Some(1), .Some(2), .Some(3), .Some(4), .Some(5), .Some(6), .Some(7), .Some(8), .Some(9)]
+        let none_there: Vec<Option<f64>> = [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None]
+        let position: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        conn.register_table("holes", HostTable.new()
+            .with_column("p", ColumnValues.of(position))
+            .with_column("n", ColumnValues.of(numbers))
+            .with_column("w", ColumnValues.of(words))
+            .with_column("d", ColumnValues.of(days))
+            .with_column("full", ColumnValues.of(all_there))
+            .with_column("empty", ColumnValues.of(none_there)))?
+
+        assert host_shown(conn, "SELECT toTypeName(n), toTypeName(w), toTypeName(d), toTypeName(full), toTypeName(empty) FROM holes LIMIT 1")
+            == "Nullable(Int64)\tNullable(String)\tNullable(Date32)\tNullable(UInt8)\tNullable(Float64)\n"
+        // Row by row: the NULLs are where the `.None`s were, across the byte
+        // boundary of the NULL bits.
+        assert host_shown(conn, "SELECT ifNull(toString(n), '-'), ifNull(w, '-') FROM holes ORDER BY p")
+            == "1\t-\n-\tb\n3\t\n-\td\n5\t-\n6\tf\n7\tg\n8\th\n-\ti\n10\t-\n"
+        assert host_shown(conn, "SELECT count(d), min(d), max(d), count(full), sum(full), count(empty) FROM holes") == "2\t2026-01-01\t2026-01-10\t10\t45\t0\n"
+    }
+}
+
+test "a column takes the ClickHouse type it is given" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let amounts: Vec<decimal.Decimal> = [decimal.Decimal.parse_exact("12.50")?, decimal.Decimal.parse_exact("-0.01")?, decimal.Decimal.parse_exact("1000000.00")?]
+        let maybe: Vec<Option<decimal.Decimal>> = [.Some(decimal.Decimal.parse_exact("1.5")?), .None, .Some(decimal.Decimal.parse_exact("2.25")?)]
+        let days: Vec<std.time.Date> = [std.time.date(2026, 1, 1)?, std.time.date(2026, 6, 15)?, std.time.date(2026, 12, 31)?]
+        let instants: Vec<std.time.Timestamp> = [std.time.Timestamp { ns: 0 }, std.time.Timestamp { ns: 1798588799000000000 }, std.time.Timestamp { ns: 1798588800999999999 }]
+        let tags: Vec<str> = ["red", "green", "red"]
+        let small: Vec<i64> = [1, 2, 3]
+        conn.register_table("typed", HostTable.new()
+            .with_column("p", ColumnValues.of(small))
+            .with_typed_column("amount", "Decimal(18, 2)", ColumnValues.of(amounts))
+            .with_typed_column("maybe", "Decimal(9, 3)", ColumnValues.of(maybe))
+            .with_typed_column("day", "Date", ColumnValues.of(days))
+            .with_typed_column("at", "DateTime('Asia/Tokyo')", ColumnValues.of(instants))
+            .with_typed_column("tag", "LowCardinality(String)", ColumnValues.of(tags))
+            .with_typed_column("narrow", "UInt8", ColumnValues.of(small)))?
+
+        assert host_shown(conn, "SELECT toTypeName(amount), toTypeName(maybe), toTypeName(day), toTypeName(at), toTypeName(tag), toTypeName(narrow) FROM typed LIMIT 1")
+            == "Decimal(18, 2)\tNullable(Decimal(9, 3))\tDate\tDateTime(\\'Asia/Tokyo\\')\tLowCardinality(String)\tUInt8\n"
+        assert host_shown(conn, "SELECT sum(amount), sum(maybe), max(day), max(narrow) FROM typed") == "1000012.49\t3.75\t2026-12-31\t3\n"
+        // Whole seconds, in the zone of the type: the fraction is dropped, not rounded up.
+        assert host_shown(conn, "SELECT at FROM typed ORDER BY p") == "1970-01-01 09:00:00\n2026-12-30 08:59:59\n2026-12-30 09:00:00\n"
+        assert host_shown(conn, "SELECT tag, count() FROM typed GROUP BY tag ORDER BY tag") == "green\t1\nred\t2\n"
+
+        // A decimal column cannot guess its scale.
+        assert std.text.contains(register_refusal(conn, "untyped", HostTable.new().with_column("amount", ColumnValues.of(amounts))), "needs its ClickHouse type")
+        // A value that does not fit the type is an error when it is read, not a wrapped number.
+        let big: Vec<i64> = [1, 300]
+        conn.register_table("too_big", HostTable.new().with_typed_column("v", "UInt8", ColumnValues.of(big)))?
+        assert std.text.starts_with(host_shown(conn, "SELECT sum(v) FROM too_big"), "error ")
+        // A type chDB does not know, and one the values cannot become, are refused at once.
+        assert register_refusal(conn, "odd", HostTable.new().with_typed_column("v", "NoSuchType", ColumnValues.of(small))) != ""
+        assert register_refusal(conn, "odd", HostTable.new().with_typed_column("v", "Array(Int64)", ColumnValues.of(small))) != ""
+        // Nothing was registered by the refusals. 60 is UNKNOWN_TABLE.
+        assert std.text.starts_with(host_shown(conn, "SELECT * FROM odd"), "error 60:")
+    }
+}
+
+test "a registered table is read like any table until it is unregistered" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let ids: Vec<u64> = [1, 2, 3]
+        let names: Vec<str> = ["ann", "bob", "cy"]
+        let people = HostTable.new().with_column("id", ColumnValues.of(ids)).with_column("name", ColumnValues.of(names))
+        conn.register_table("people", people)?
+
+        // Several times, twice in one statement, and joined with a real table.
+        assert host_shown(conn, "SELECT count() FROM people") == "3\n"
+        assert host_shown(conn, "SELECT count() FROM people AS a CROSS JOIN people AS b") == "9\n"
+        let _ = conn.query_bytes("CREATE TABLE orders (id UInt64, total UInt64) ENGINE = Memory", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO orders VALUES (1, 10), (1, 5), (3, 7)", .CSV)?
+        assert host_shown(conn, "SELECT name, sum(total) FROM people JOIN orders USING (id) GROUP BY name ORDER BY name") == "ann\t15\ncy\t7\n"
+        // Its rows can be copied into a real table.
+        let _ = conn.query_bytes("CREATE TABLE kept ENGINE = Memory AS SELECT * FROM people", .CSV)?
+
+        // Only this connection sees it.
+        let other = db.connect()?
+        defer Connection.close(move other)
+        assert std.text.starts_with(host_shown(other, "SELECT * FROM people"), "error 60:")
+
+        // The table is a copy: the same Blood value can be registered again
+        // under another name, and a name can be taken only once.
+        conn.register_table("people_again", people)?
+        assert host_shown(conn, "SELECT max(name) FROM people_again") == "cy\n"
+        assert register_refusal(conn, "people", people) != ""
+
+        conn.unregister_table("people")?
+        assert std.text.starts_with(host_shown(conn, "SELECT * FROM people"), "error 60:")
+        // The other registration and the copy are untouched.
+        assert host_shown(conn, "SELECT count() FROM people_again") == "3\n"
+        assert host_shown(conn, "SELECT count() FROM kept") == "3\n"
+        // The name is free again; DROP TABLE removes a registered table as well.
+        conn.register_table("people", people)?
+        let _ = conn.query_bytes("DROP TABLE people", .CSV)?
+        assert std.text.starts_with(host_shown(conn, "SELECT * FROM people"), "error 60:")
+
+        let unknown: i32 = try { conn.unregister_table("never_registered")?; 0 } catch { e => e.code }
+        assert unknown != 0
+        // `people_again` is still registered when the connection closes,
+        // which is when chDB frees it.
+    }
+}
+
+test "tables that cannot be what they say are refused before chDB reads them" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert std.text.contains(register_refusal(conn, "t", HostTable.new()), "at least one column")
+        let three: Vec<u8> = [1, 2, 3]
+        let two: Vec<u8> = [1, 2]
+        let uneven = HostTable.new().with_column("a", ColumnValues.of(three)).with_column("b", ColumnValues.of(two))
+        assert std.text.contains(register_refusal(conn, "t", uneven), "column `b` has 2 rows where `a` has 3")
+        let nul: ErrorKind = try { conn.register_table("a\x00b", HostTable.new().with_column("a", ColumnValues.of(three)))?; ErrorKind.Query } catch { e => e.kind }
+        assert nul == ErrorKind.Argument
+        // Two columns of one name: chDB's own check.
+        let twice = HostTable.new().with_column("a", ColumnValues.of(three)).with_column("a", ColumnValues.of(three))
+        assert register_refusal(conn, "t", twice) != ""
+
+        // Values whose bytes are not what their kind says: eight bytes a row
+        // are declared, three bytes are there. chDB would read 24.
+        let short = ColumnValues.of(three)
+        short.kind = .Int64
+        assert std.text.contains(register_refusal(conn, "t", HostTable.new().with_column("a", move short)), "do not have the layout of the kind")
+
+        // None of them left anything behind.
+        assert std.text.starts_with(host_shown(conn, "SELECT * FROM t"), "error 60:")
+        // An empty table is a table.
+        let nothing: Vec<str> = []
+        conn.register_table("t", HostTable.new().with_column("s", ColumnValues.of(nothing)))?
+        assert host_shown(conn, "SELECT count(), toTypeName(any(s)) FROM t") == "0\tString\n"
+    }
+}
+
+test "a large table is read whole, on several threads" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect_with(ConnectOptions.default().with_setting("max_threads", "4"))?
+        defer Connection.close(move conn)
+
+        let n = 1000000u64
+        let ids: Vec<u64> = Vec.with_capacity(n)
+        let labels: Vec<str> = Vec.with_capacity(n)
+        let halves: Vec<Option<i32>> = Vec.with_capacity(n)
+        for i in 0..n {
+            ids.push(i)
+            labels.push("row $i")
+            halves.push(if i % 2 == 0 { .Some(i.to_i32()) } else { .None })
+        }
+        conn.register_table("big", HostTable.new()
+            .with_column("id", ColumnValues.of(ids))
+            .with_column("label", ColumnValues.of(labels))
+            .with_column("half", ColumnValues.of(halves)))?
+        assert host_shown(conn, "SELECT count(), sum(id), countIf(label != concat('row ', toString(id))), count(half), sum(half) FROM big")
+            == "1000000\t499999500000\t0\t500000\t249999500000\n"
+        // A snapshot: clearing the Blood values afterwards changes nothing.
+        ids.clear()
+        labels.clear()
+        assert host_shown(conn, "SELECT max(id), max(length(label)) FROM big") == "999999\t10\n"
+        conn.unregister_table("big")?
+    }
+}

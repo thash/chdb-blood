@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Typed results: the answer to a query as columns of values, and its rows
+/// read into structs.
+///
+/// ```blood
+/// @derive(chdb.Row)
+/// struct City { name: str, population: u64, area: Option<f64> }
+///
+/// let cities = conn.query_as<City>("SELECT name, population, area FROM cities")?
+/// ```
+///
+/// chDB hands the result over as typed columns: fixed-width numbers back to
+/// back, strings as one run of bytes plus offsets, and a byte per row marking
+/// NULLs. `query_table` copies those buffers into a `Table` and releases chDB's
+/// result before it returns, so a `Table` is an ordinary value that needs no
+/// closing. Reading a cell checks that the column's ClickHouse type suits the
+/// Blood type asked for; a mismatch, a NULL without an `Option` to hold it, or
+/// a number out of range is an `Error` of kind `.Decode`, never a guess.
+namespace chdb
+
+// The values of chdb_layout in chdb.h that results use.
+priv const LAYOUT_INT8: u32 = 1
+priv const LAYOUT_INT64: u32 = 4
+priv const LAYOUT_UINT8: u32 = 5
+priv const LAYOUT_UINT64: u32 = 8
+priv const LAYOUT_FLOAT32: u32 = 9
+priv const LAYOUT_FLOAT64: u32 = 10
+priv const LAYOUT_BOOL8: u32 = 11
+priv const LAYOUT_FIXED_BYTES: u32 = 13
+priv const LAYOUT_STRING_OFFSETS: u32 = 14
+priv const LAYOUT_LIST: u32 = 17
+priv const LAYOUT_STRUCT: u32 = 18
+
+/// What the values of a column are, which decides the Blood types that can
+/// read them.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Int8 to Int64, the codes of an Enum, and Interval.
+    Int
+    /// UInt8 to UInt64, and IPv4.
+    UInt
+    /// Float32 and Float64.
+    Float
+    /// Bool.
+    Bool
+    /// String, and every type chDB hands over as text (JSON, Variant, ...).
+    Text
+    /// Date and Date32: days since 1970-01-01.
+    Date
+    /// DateTime: seconds since 1970-01-01 00:00:00 UTC. DateTime64(P): units
+    /// of 10^-P seconds.
+    DateTime
+    /// Time: seconds. Time64(P): units of 10^-P seconds.
+    Time
+    /// Decimal of any precision: an integer scaled by a power of ten.
+    Decimal
+    /// FixedString, UUID, IPv6, Int128 and wider: a fixed number of bytes.
+    Bytes
+    /// Array: each row is a run of elements in the column's one child.
+    Array
+    /// Map: as Array, with a child that is a Tuple of `keys` and `values`.
+    Map
+    /// Tuple: one child per element, each with a value for every row.
+    Tuple
+    /// A layout this package does not know.
+    Unknown
+}
+
+/// One column of a `Table`, or of the elements inside an Array, Map or Tuple
+/// column.
+pub struct Column {
+    priv name: str
+    priv type_name: str
+    priv kind: Kind
+    // Whether fixed-width integers are sign-extended when read.
+    priv signed: bool
+    // Bytes per value; 0 for text and nested columns.
+    priv width: u64
+    // Digits after the decimal point: the S of Decimal(P, S) and the P of
+    // DateTime64(P) and Time64(P).
+    priv scale: u8
+    priv rows: u64
+    // Fixed-width values back to back, or the bytes of all strings.
+    priv values: std.bytes.Bytes
+    // For text: `rows + 1` positions in `values`; string i is
+    // [offsets[i], offsets[i + 1]). For Array and Map: the same, as positions
+    // in the child.
+    priv offsets: Vec<u64>
+    // One byte per row, nonzero for NULL; empty when the type is not Nullable.
+    priv nulls: std.bytes.Bytes
+    // Array and Map: one child holding the elements of all rows. Tuple: one
+    // child per element. Empty for every other kind, and for a result
+    // without rows, where chDB hands over no columns to learn them from.
+    priv children: Vec<Column>
+}
+
+/// The column's name in the result. A child column is named after its
+/// parent: `tags[]` for the elements of the Array `tags`, `point.x` for
+/// element `x` of the Tuple `point`, `point.0` if the elements have no names.
+pub fn Column.name(c: Column) -> str { c.name.clone() }
+
+/// The column's ClickHouse type, such as "Nullable(Decimal(12, 2))".
+pub fn Column.type_name(c: Column) -> str { c.type_name.clone() }
+
+pub fn Column.kind(c: Column) -> Kind { c.kind }
+
+/// Number of rows.
+pub fn Column.len(c: Column) -> u64 { c.rows }
+
+/// Whether the value at `row` is NULL. False for a row that does not exist.
+pub fn Column.is_null(c: Column, row: u64) -> bool {
+    row < c.nulls.len() && c.nulls.view_of()[row] != 0
+}
+
+/// Reads the value at `row` as a `T`.
+pub fn Column.get<T: FromCell>(c: Column, row: u64) -> T fails { Error } {
+    T.from_cell(c, row)?
+}
+
+/// Number of child columns: 1 for an Array or Map, the number of elements
+/// for a Tuple, 0 otherwise.
+pub fn Column.child_count(c: Column) -> u64 { c.children.len() }
+
+/// The child column at `index`, counting from 0.
+pub fn Column.child(c: Column, index: u64) -> Option<view Column> { c.children.get_view(index) }
+
+/// For an Array or Map: the rows of the child column that make up the value
+/// at `row`, as a first row and the row after the last. `.None` for other
+/// kinds and for a row that does not exist.
+pub fn Column.element_range(c: Column, row: u64) -> Option<(u64, u64)> {
+    if (c.kind != Kind.Array && c.kind != Kind.Map) || row >= c.rows {
+        return .None
+    }
+    .Some((c.offsets[row], c.offsets[row + 1]))
+}
+
+/// The whole answer to a query, copied into Blood: columns of equal length.
+pub struct Table {
+    priv columns: Vec<Column>
+    priv rows: u64
+}
+
+pub fn Table.row_count(t: Table) -> u64 { t.rows }
+
+pub fn Table.column_count(t: Table) -> u64 { t.columns.len() }
+
+/// The column at `index`, counting from 0.
+pub fn Table.column(t: Table, index: u64) -> Option<view Column> { t.columns.get_view(index) }
+
+/// The position of the column called `name`, if there is exactly one.
+pub fn Table.find(t: Table, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..t.columns.len() {
+        if t.columns[i].name == name {
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Reads one cell as a `T`.
+pub fn Table.get<T: FromCell>(t: Table, column: u64, row: u64) -> T fails { Error } {
+    if column >= t.columns.len() {
+        fail decode_error("the result has ${t.columns.len()} columns, so there is no column $column")
+    }
+    T.from_cell(t.columns[column], row)?
+}
+
+/// Reads every row as a `T`. Each field of `T` takes the column of the same
+/// name; columns that no field asks for are ignored.
+pub fn Table.rows<T: Row>(t: Table) -> Vec<T> fails { Error } {
+    let wanted = T.columns()
+    let map: Vec<u32> = Vec.with_capacity(wanted.len())
+    for i in 0..wanted.len() {
+        let .Some(at) = t.find(wanted[i]) else {
+            fail decode_error("the result has no single column named `${wanted[i]}`; it has: ${column_list(t)}")
+        }
+        map.push(at.to_u32())
+    }
+    let out: Vec<T> = Vec.with_capacity(t.rows)
+    for row in 0..t.rows {
+        out.push(T.from_row(t, row, map)?)
+    }
+    out
+}
+
+priv fn column_list(t: Table) -> str {
+    let out = ""
+    for i in 0..t.columns.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(t.columns[i].name)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+/// Runs `sql` and returns its result as typed columns. No output format is
+/// involved: the values arrive in ClickHouse's own in-memory layout.
+pub fn Connection.query_table(conn: Connection, sql: str) -> Table needs { Sys } fails { Error } {
+    load_table(Sys.query_columns_n(ConnHandle { raw: conn.raw }, sql))?
+}
+
+/// `query_table` with named parameters; see `query_with_params`.
+pub fn Connection.query_table_with_params(conn: Connection, sql: str, params: [Param]) -> Table needs { Sys } fails { Error } {
+    load_table(result_handle(call_with_params(ConnHandle { raw: conn.raw }, sql, "", params, .Columns)?))?
+}
+
+/// Runs `sql` and reads every row of the result as a `T`.
+pub fn Connection.query_as<T: Row>(conn: Connection, sql: str) -> Vec<T> needs { Sys } fails { Error } {
+    conn.query_table(sql)?.rows<T>()?
+}
+
+/// `query_as` with named parameters; see `query_with_params`.
+pub fn Connection.query_as_with_params<T: Row>(conn: Connection, sql: str, params: [Param]) -> Vec<T> needs { Sys } fails { Error } {
+    conn.query_table_with_params(sql, params)?.rows<T>()?
+}
+
+// ---------------------------------------------------------------------------
+// Copying a columnar result out of chDB
+// ---------------------------------------------------------------------------
+
+priv fn load_table(returned: Option<ResultHandle>) -> Table needs { Sys } fails { Error } {
+    let .Some(handle) = returned else {
+        fail Error { kind: .Query, code: 0, message: "chDB returned no result" }
+    }
+    // Everything below copies out of the result, so it is released on every
+    // path, including the failing ones.
+    defer Sys.destroy_query_result(handle)
+    if take_error(handle) is .Some(e) {
+        fail e
+    }
+    let column_count = Sys.result_column_count(handle)
+    let rows = Sys.result_row_count(handle)
+    let chunks = Sys.result_chunk_count(handle)
+    let columns: Vec<Column> = Vec.new()
+    let index: i32 = 0
+    while index < column_count {
+        let name = text_or_empty(Sys.result_column_name(handle, index))
+        let type_name = text_or_empty(Sys.result_column_type(handle, index))
+        // chDB keeps the result as chunks of rows and gives a view of the
+        // column for each chunk.
+        let parts: Vec<ColumnHandle> = Vec.with_capacity(chunks)
+        for chunk in 0..chunks {
+            let .Some(part) = Sys.result_column(handle, chunk, index) else {
+                fail internal_error("chDB has no column $index in chunk $chunk")
+            }
+            parts.push(part)
+        }
+        let column = build_column(name, type_name, parts)?
+        if column.rows != rows {
+            fail internal_error("column `${column.name}` has ${column.rows} rows where the result has $rows")
+        }
+        columns.push(column)
+        index += 1
+    }
+    Table { columns, rows }
+}
+
+// Copies one column out of chDB. `parts` are chDB's views of it, one per
+// chunk of rows; their buffers are joined into one `Column`. The elements of
+// an Array, a Map or a Tuple are columns as well and are copied the same way,
+// so this calls itself for them.
+priv fn build_column(name: str, type_name: str, parts: [ColumnHandle]) -> Column needs { Sys } fails { Error } {
+    let bare = bare_type(type_name)
+    if parts.len() == 0 {
+        // A result without rows has no chunks, and so nothing to ask for the
+        // layout. The type name is all there is to go by.
+        return Column {
+            name: name.clone(),
+            type_name: type_name.clone(),
+            kind: kind_from_name(bare),
+            signed: false,
+            width: 0,
+            scale: scale_of(bare),
+            rows: 0,
+            values: std.bytes.Bytes.new(),
+            offsets: Vec.new(),
+            nulls: std.bytes.Bytes.new(),
+            children: Vec.new(),
+        }
+    }
+
+    let layout = Sys.column_layout(parts[0])
+    let width = Sys.column_value_width(parts[0]).to_u64()
+    let has_offsets = layout == LAYOUT_STRING_OFFSETS || layout == LAYOUT_LIST
+    let rows: u64 = 0
+    for i in 0..parts.len() {
+        if Sys.column_layout(parts[i]) != layout {
+            fail internal_error("column `$name` changes its layout between chunks")
+        }
+        rows += Sys.column_row_count(parts[i])
+    }
+
+    let values = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = Vec.new()
+    let nulls = std.bytes.Bytes.new()
+    if has_offsets {
+        offsets.reserve(rows + 1)
+        offsets.push(0)
+    } else {
+        values.reserve(rows * width)
+    }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let n = Sys.column_row_count(part)
+        if has_offsets {
+            // Each chunk's offsets start again at 0, so they are shifted by
+            // what the chunks before it hold: bytes of text, or elements.
+            let .Some(source) = Sys.column_offsets(part) else {
+                fail internal_error("column `$name` has no offsets")
+            }
+            let local: Vec<u64> = Vec.filled(n + 1, 0)
+            let _ = Sys.copy_offsets(mut local.slice_mut(0, n + 1), source, std.ffi.CSize.from_u64((n + 1) * 8))
+            if local[0] != 0 {
+                fail internal_error("column `$name` has offsets that do not start at 0")
+            }
+            let base = offsets[offsets.len() - 1]
+            if layout == LAYOUT_STRING_OFFSETS {
+                append(mut values, Sys.column_values(part), local[n])
+            }
+            for k in 1..(n + 1) {
+                // Reading a cell slices by these numbers. Checking them once
+                // here turns a malformed result into an error instead of a
+                // trap at whatever cell is read first.
+                if local[k] < local[k - 1] {
+                    fail internal_error("column `$name` has offsets that go backwards")
+                }
+                offsets.push(base + local[k])
+            }
+        } else if width > 0 {
+            append(mut values, Sys.column_values(part), n * width)
+        }
+        append(mut nulls, Sys.column_null_map(part), n)
+    }
+    if !nulls.is_empty() && nulls.len() != rows {
+        fail internal_error("column `$name` marks NULLs for only some of its chunks")
+    }
+
+    let children: Vec<Column> = Vec.new()
+    if layout == LAYOUT_LIST || layout == LAYOUT_STRUCT {
+        let count = Sys.column_child_count(parts[0]).to_u64()
+        for k in 0..count {
+            let slot = std.ffi.CSize.from_u64(k)
+            let child_parts: Vec<ColumnHandle> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() {
+                let .Some(child) = Sys.column_child(parts[i], slot) else {
+                    fail internal_error("column `$name` has no child $k in chunk $i")
+                }
+                child_parts.push(child)
+            }
+            // Named after the parent, so that an error about an element says
+            // where the element is.
+            let child_name = if layout == LAYOUT_LIST {
+                "$name[]"
+            } else {
+                let element = text_or_empty(Sys.column_child_name(parts[0], slot))
+                if element.is_empty() { "$name.$k" } else { "$name.$element" }
+            }
+            let child = build_column(child_name, text_or_empty(Sys.column_type(child_parts[0])), child_parts)?
+            // A Tuple's elements each have a value per row; an Array's child
+            // has as many rows as the last offset says.
+            let expected = if layout == LAYOUT_LIST { offsets[rows] } else { rows }
+            if child.rows != expected {
+                fail internal_error("column `${child.name}` has ${child.rows} rows where $expected are expected")
+            }
+            children.push(child)
+        }
+    }
+
+    Column {
+        name: name.clone(),
+        type_name: type_name.clone(),
+        kind: kind_of(layout, bare),
+        signed: layout >= LAYOUT_INT8 && layout <= LAYOUT_INT64,
+        width,
+        scale: scale_of(bare),
+        rows,
+        values,
+        offsets,
+        nulls,
+        children,
+    }
+}
+
+// Appends `n` bytes that chDB owns to a buffer that Blood owns.
+priv fn append(mut out: std.bytes.Bytes, source: Option<std.ffi.Ptr<u8>>, n: u64) needs { Sys } {
+    if n == 0 {
+        return
+    }
+    let .Some(from) = source else {
+        return
+    }
+    let start = out.len()
+    out.resize(start + n, 0)
+    let _ = Sys.memcpy(mut out.slice_mut(start, start + n), from, std.ffi.CSize.from_u64(n))
+}
+
+priv fn text_or_empty(text: Option<std.ffi.CStr>) -> str {
+    let .Some(c) = text else {
+        return ""
+    }
+    c.to_str() ?? ""
+}
+
+// "Nullable(LowCardinality(String))" -> "String".
+priv fn bare_type(type_name: str) -> str {
+    let t = type_name.clone()
+    loop {
+        let inner: Option<str> = try { .Some(std.text.strip_prefix(t, "Nullable(")?) } catch { std.NotFound { .. } => {
+            try { .Some(std.text.strip_prefix(t, "LowCardinality(")?) } catch { std.NotFound { .. } => .None }
+        } }
+        let .Some(rest) = inner else {
+            break
+        }
+        t = std.text.strip_suffix(rest, ")") ?? rest
+    }
+    t
+}
+
+priv fn kind_of(layout: u32, bare: str) -> Kind {
+    if layout == LAYOUT_STRING_OFFSETS {
+        return .Text
+    }
+    if layout == LAYOUT_LIST {
+        return if std.text.starts_with(bare, "Map(") { .Map } else { .Array }
+    }
+    if layout == LAYOUT_STRUCT {
+        return .Tuple
+    }
+    if layout == LAYOUT_BOOL8 {
+        return .Bool
+    }
+    if layout == LAYOUT_FLOAT32 || layout == LAYOUT_FLOAT64 {
+        return .Float
+    }
+    if std.text.starts_with(bare, "Decimal") {
+        return .Decimal
+    }
+    if layout == LAYOUT_FIXED_BYTES {
+        return .Bytes
+    }
+    // "DateTime" before "Date": the second is a prefix of the first.
+    if std.text.starts_with(bare, "DateTime") {
+        return .DateTime
+    }
+    if std.text.starts_with(bare, "Date") {
+        return .Date
+    }
+    if std.text.starts_with(bare, "Time") {
+        return .Time
+    }
+    if layout >= LAYOUT_INT8 && layout <= LAYOUT_INT64 {
+        return .Int
+    }
+    if layout >= LAYOUT_UINT8 && layout <= LAYOUT_UINT64 {
+        return .UInt
+    }
+    .Unknown
+}
+
+// The kind of a column that has no rows to show its layout, from its type
+// name alone. It follows the mapping chdb.h documents for
+// chdb_query_columns_n, and has to agree with `kind_of` wherever both apply.
+priv fn kind_from_name(bare: str) -> Kind {
+    if starts(bare, "Array(") { return .Array }
+    if starts(bare, "Map(") { return .Map }
+    if starts(bare, "Tuple(") { return .Tuple }
+    if starts(bare, "Decimal") { return .Decimal }
+    if starts(bare, "DateTime") { return .DateTime }
+    if starts(bare, "Date") { return .Date }
+    if starts(bare, "Time") { return .Time }
+    if starts(bare, "Bool") { return .Bool }
+    if starts(bare, "Float") || starts(bare, "BFloat") { return .Float }
+    // The wide integers come as bytes; test for them before "Int" and "UInt".
+    if starts(bare, "Int128") || starts(bare, "Int256") || starts(bare, "UInt128") || starts(bare, "UInt256") { return .Bytes }
+    if starts(bare, "FixedString") || starts(bare, "UUID") || starts(bare, "IPv6") { return .Bytes }
+    if starts(bare, "Int") || starts(bare, "Enum") || starts(bare, "Interval") { return .Int }
+    if starts(bare, "UInt") || starts(bare, "IPv4") { return .UInt }
+    // String, and the types without a layout of their own, which chDB hands
+    // over as text.
+    .Text
+}
+
+priv fn starts(text: str, prefix: str) -> bool { std.text.starts_with(text, prefix) }
+
+// The digits after the decimal point that the type declares: the S of
+// "Decimal(P, S)" and the P of "DateTime64(P, ...)" and "Time64(P)". 0 for
+// every other type.
+priv fn scale_of(bare: str) -> u8 {
+    let argument = if std.text.starts_with(bare, "Decimal(") {
+        1u64
+    } else if std.text.starts_with(bare, "DateTime64(") || std.text.starts_with(bare, "Time64(") {
+        0u64
+    } else {
+        return 0
+    }
+    let open = std.text.find(bare, "(") ?? { return 0 }
+    let inside = std.text.strip_suffix(bare[(open + 1)..bare.len()], ")") ?? { return 0 }
+    let parts = std.text.split(inside, ",")
+    if argument >= parts.len() {
+        return 0
+    }
+    std.num.parse_u8(std.text.trim(parts[argument])) ?? 0
+}
+
+priv fn decode_error(message: str) -> Error {
+    Error { kind: .Decode, code: 0, message: message.clone() }
+}
+
+priv fn internal_error(message: str) -> Error {
+    Error { kind: .Query, code: 0, message: "unexpected columnar result: $message" }
+}
+

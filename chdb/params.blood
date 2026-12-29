@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Values for the `{name:Type}` placeholders of a statement.
+///
+/// chDB takes every parameter as text and parses it as the type the
+/// placeholder declares. That text has its own escaping rules: in a `String`
+/// parameter a backslash starts an escape, so the Windows path `C:\temp\new`
+/// would arrive with a tab and a newline in it, and a real tab or newline is
+/// refused outright. `Param.of` writes each Blood value in the form that
+/// parses back to exactly that value, which is why a `Param` is built by a
+/// function and not written as a struct literal.
+namespace chdb
+
+/// A named value for one placeholder.
+///
+/// ```blood
+/// conn.query_with_params(
+///     "SELECT count() FROM events WHERE user = {user:String} AND id IN {ids:Array(UInt64)}",
+///     .CSV,
+///     [chdb.Param.of("user", name), chdb.Param.of("ids", ids)])?
+/// ```
+pub struct Param {
+    priv name: str
+    // The value, already in the text form chDB parses.
+    priv text: str
+}
+
+/// Binds `value` to the placeholder called `name`. Any type with `ToParam`
+/// can be bound: integers, floats, `bool`, `str`, `Bytes`, `decimal.Decimal`,
+/// dates and times, an `Option` of one of these (`.None` is NULL) and a `Vec`
+/// of them (an Array).
+///
+/// The placeholder's type decides how chDB reads the text, and chDB is
+/// lenient there: `300` for an `Int8` wraps to 44, and digits beyond the scale
+/// of a `Decimal` are dropped. Choose a placeholder type that holds the
+/// value.
+pub fn Param.of<T: ToParam>(name: str, value: T) -> Param {
+    let text = ""
+    T.write_value(value, mut text)
+    Param { name: name.clone(), text }
+}
+
+/// Binds NULL, for a `Nullable(...)` placeholder.
+pub fn Param.null(name: str) -> Param {
+    Param { name: name.clone(), text: "\\N" }
+}
+
+/// Binds an identifier, for an `{name:Identifier}` placeholder that stands
+/// for a table or column name. chDB takes an identifier as it is, without the
+/// escapes of a `String`, so this is not the same as binding a `str`.
+pub fn Param.identifier(name: str, identifier: str) -> Param {
+    Param { name: name.clone(), text: identifier.clone() }
+}
+
+/// Binds text that is already in the form chDB parses, for the types that
+/// `ToParam` does not cover: `(7, 'x')` for a Tuple, `{'a': 1}` for a Map.
+/// Nothing is escaped; the caller answers for the text.
+pub fn Param.raw(name: str, literal: str) -> Param {
+    Param { name: name.clone(), text: literal.clone() }
+}
+
+/// The placeholder this value is for.
+pub fn Param.name(p: Param) -> str { p.name.clone() }
+
+/// The value as chDB will receive it.
+pub fn Param.text(p: Param) -> str { p.text.clone() }
+
+/// A Blood type whose values can be bound to a placeholder.
+pub trait ToParam {
+    /// Appends the value in the form chDB parses when it is the whole
+    /// parameter.
+    fn write_value(v: Self, mut out: str)
+    /// Appends the value in the form chDB parses inside an Array: text in
+    /// single quotes, NULL as the word.
+    fn write_nested(v: Self, mut out: str)
+}
+
+impl ToParam for i8 {
+    fn write_value(v: i8, mut out: str) { out.push("$v") }
+    fn write_nested(v: i8, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for i16 {
+    fn write_value(v: i16, mut out: str) { out.push("$v") }
+    fn write_nested(v: i16, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for i32 {
+    fn write_value(v: i32, mut out: str) { out.push("$v") }
+    fn write_nested(v: i32, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for i64 {
+    fn write_value(v: i64, mut out: str) { out.push("$v") }
+    fn write_nested(v: i64, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for u8 {
+    fn write_value(v: u8, mut out: str) { out.push("$v") }
+    fn write_nested(v: u8, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for u16 {
+    fn write_value(v: u16, mut out: str) { out.push("$v") }
+    fn write_nested(v: u16, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for u32 {
+    fn write_value(v: u32, mut out: str) { out.push("$v") }
+    fn write_nested(v: u32, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for u64 {
+    fn write_value(v: u64, mut out: str) { out.push("$v") }
+    fn write_nested(v: u64, mut out: str) { out.push("$v") }
+}
+
+// Blood prints a float with the fewest digits that read back as the same
+// value, and writes NaN and the infinities as "NaN", "inf" and "-inf", all of
+// which chDB reads.
+impl ToParam for f32 {
+    fn write_value(v: f32, mut out: str) { out.push("$v") }
+    fn write_nested(v: f32, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for f64 {
+    fn write_value(v: f64, mut out: str) { out.push("$v") }
+    fn write_nested(v: f64, mut out: str) { out.push("$v") }
+}
+
+impl ToParam for bool {
+    fn write_value(v: bool, mut out: str) { out.push(if v { "true" } else { "false" }) }
+    fn write_nested(v: bool, mut out: str) { out.push(if v { "true" } else { "false" }) }
+}
+
+/// For String, FixedString, Enum (by name) and every other type that chDB
+/// reads from text.
+impl ToParam for str {
+    fn write_value(v: str, mut out: str) { push_escaped(mut out, v, false) }
+    fn write_nested(v: str, mut out: str) {
+        out.push("'")
+        push_escaped(mut out, v, true)
+        out.push("'")
+    }
+}
+
+/// For a String or FixedString placeholder whose value is not text: every
+/// byte arrives as it is.
+impl ToParam for std.bytes.Bytes {
+    fn write_value(v: std.bytes.Bytes, mut out: str) { push_bytes_escaped(mut out, v.view_of(), false) }
+    fn write_nested(v: std.bytes.Bytes, mut out: str) {
+        out.push("'")
+        push_bytes_escaped(mut out, v.view_of(), true)
+        out.push("'")
+    }
+}
+
+/// For a Decimal placeholder. chDB drops digits beyond the placeholder's
+/// scale.
+impl ToParam for decimal.Decimal {
+    fn write_value(v: decimal.Decimal, mut out: str) { out.push(v.to_str()) }
+    fn write_nested(v: decimal.Decimal, mut out: str) { out.push(v.to_str()) }
+}
+
+/// For a Date or Date32 placeholder.
+impl ToParam for std.time.Date {
+    fn write_value(v: std.time.Date, mut out: str) { std.time.push_date(mut out, v) }
+    fn write_nested(v: std.time.Date, mut out: str) {
+        out.push("'")
+        std.time.push_date(mut out, v)
+        out.push("'")
+    }
+}
+
+/// For a DateTime or DateTime64 placeholder. The value is sent as a count of
+/// seconds since 1970-01-01 00:00:00 UTC, so it names the same instant
+/// whatever time zone the placeholder or the server has. A Timestamp with a
+/// fraction of a second needs a DateTime64 placeholder; chDB refuses it for a
+/// plain DateTime instead of dropping the fraction.
+impl ToParam for std.time.Timestamp {
+    fn write_value(v: std.time.Timestamp, mut out: str) { push_timestamp(mut out, v.ns, true) }
+    fn write_nested(v: std.time.Timestamp, mut out: str) { push_timestamp(mut out, v.ns, false) }
+}
+
+/// `.None` is NULL: for a `Nullable(...)` placeholder, or an Array of
+/// Nullable elements.
+impl<T: ToParam> ToParam for Option<T> {
+    fn write_value(v: Option<T>, mut out: str) {
+        if v is .Some(x) { T.write_value(x, mut out) } else { out.push("\\N") }
+    }
+    fn write_nested(v: Option<T>, mut out: str) {
+        if v is .Some(x) { T.write_nested(x, mut out) } else { out.push("NULL") }
+    }
+}
+
+/// For an Array placeholder. A `Vec` of `Vec`s is an Array of Arrays.
+impl<T: ToParam> ToParam for Vec<T> {
+    fn write_value(v: Vec<T>, mut out: str) { push_array(mut out, v) }
+    fn write_nested(v: Vec<T>, mut out: str) { push_array(mut out, v) }
+}
+
+priv fn push_array<T: ToParam>(mut out: str, items: Vec<T>) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        T.write_nested(items[i], mut out)
+    }
+    out.push("]")
+}
+
+// Appends `text` with a backslash before each character that chDB would read
+// as something other than itself: the backslash, which starts an escape; tab
+// and newline, which end a value; NUL, which would end the C string the
+// value travels in; and, inside quotes, the quote.
+priv fn push_escaped(mut out: str, text: str, quoted: bool) {
+    // Start of the run of bytes that go over unchanged.
+    let run = 0u64
+    let n = text.len()
+    for i in 0..n {
+        let b = byte_at(text, i)
+        let escape = if b == 92 {
+            "\\\\"
+        } else if b == 9 {
+            "\\t"
+        } else if b == 10 {
+            "\\n"
+        } else if b == 0 {
+            "\\0"
+        } else if quoted && b == 39 {
+            "\\'"
+        } else {
+            ""
+        }
+        if !escape.is_empty() {
+            out.push(text[run..i])
+            out.push(escape)
+            run = i + 1
+        }
+    }
+    out.push(text[run..n])
+}
+
+// As `push_escaped`, for bytes that need not be text. Printable ASCII goes
+// over as it is and every other byte as `\xHH`, so that the result is text
+// whatever the bytes were.
+priv fn push_bytes_escaped(mut out: str, bytes: [u8], quoted: bool) {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 92 {
+            out.push("\\\\")
+        } else if quoted && b == 39 {
+            out.push("\\'")
+        } else if b >= 32 && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push("\\x")
+            std.enc.push_hex_in(mut out, bytes[i..i + 1], 1, .Upper)
+        }
+    }
+}
+
+priv fn byte_at(bytes: [u8], i: u64) -> u8 { bytes[i] }
+
+// Appends `ns` nanoseconds since the Unix epoch as seconds with an optional
+// nine-digit fraction. `whole_value` says that the text is the entire
+// parameter rather than an element of an Array, where chDB uses a different
+// parser with two quirks (seen with chDB 26.12.0) that are dealt with here.
+priv fn push_timestamp(mut out: str, ns: i64, whole_value: bool) {
+    let negative = ns < 0
+    // The magnitude as a u64, so that the most negative i64 has one.
+    let magnitude: u64 = if negative { (ns.cast_unsigned() ^ 18446744073709551615).wrapping_add(1) } else { ns.cast_unsigned() }
+    let seconds = magnitude / 1000000000
+    let fraction = magnitude % 1000000000
+    let digits = "$seconds"
+    if whole_value {
+        if negative && seconds == 0 {
+            // chDB reads "-0.5" as half a second after the epoch: the sign is
+            // lost when the whole seconds are zero. There is no spelling of
+            // such an instant that it reads correctly without knowing the
+            // placeholder's time zone, so the value is made unreadable on
+            // purpose. chDB then refuses the query and quotes this text,
+            // which is better than a time that is silently a second off.
+            out.push("-0.${nine_digits(fraction)} (chDB cannot read a time in the last second before 1970 as a parameter)")
+            return
+        }
+        if negative {
+            out.push("-")
+        }
+        // chDB takes fewer than five digits for the start of a calendar date
+        // ("1970-...") and refuses them, so small counts are padded with zeros.
+        if digits.len() < 5 {
+            out.push(std.text.repeat("0", 5 - digits.len()))
+        }
+    } else if negative {
+        out.push("-")
+    }
+    out.push(digits)
+    if fraction != 0 {
+        out.push(".")
+        out.push(nine_digits(fraction))
+    }
+}
+
+priv fn nine_digits(n: u64) -> str {
+    let digits = "$n"
+    let out = std.text.repeat("0", 9 - digits.len())
+    out.push(digits)
+    out
+}

@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Settings and stored parameters of one connection, changed without SQL.
+///
+/// `set_setting` does what `SET name = value` does. What it adds is
+/// `store_param`: a value kept on the connection for every later statement
+/// to use as `{name:Type}`. A credential stored that way never appears in
+/// the text of a statement, and so not in logs of statements either.
+///
+/// ```blood
+/// conn.store_param(chdb.Param.of("s3_key", key))?
+/// conn.store_param(chdb.Param.of("s3_secret", secret))?
+/// conn.query("SELECT count() FROM s3('https://…/data.parquet', {s3_key:String}, {s3_secret:String})", .CSV)?
+/// ```
+namespace chdb
+
+/// Sets the ClickHouse setting `name` to `value` for this connection only.
+/// The value goes through the same checks as in a `SET` statement.
+///
+/// chDB refuses without giving a reason. The causes it documents: a setting
+/// it does not know, a value the setting rejects, a connection that is
+/// read-only, or a streaming insert that is open on the connection. The
+/// connection is unchanged then.
+pub fn Connection.set_setting(conn: Connection, name: str, value: str) needs { Sys } fails { Error } {
+    check_setting_name(name)?
+    change(conn, name, .Some(value), "set the setting `$name` to `$value`")?
+}
+
+/// Puts the setting `name` back to its default for this connection.
+pub fn Connection.reset_setting(conn: Connection, name: str) needs { Sys } fails { Error } {
+    check_setting_name(name)?
+    change(conn, name, .None, "reset the setting `$name`")?
+}
+
+/// The value the setting `name` has on this connection, as text, or `.None`
+/// if chDB has no setting of that name.
+pub fn Connection.setting(conn: Connection, name: str) -> Option<str> needs { Sys } fails { Error } {
+    check_setting_name(name)?
+    read(conn, name)?
+}
+
+/// Keeps `param` on the connection: from now on every statement on it can
+/// use the placeholder `{name:Type}` without being given the value again. A
+/// parameter passed to one call (`query_with_params`) wins over a stored one
+/// of the same name, for that call.
+pub fn Connection.store_param(conn: Connection, param: Param) needs { Sys } fails { Error } {
+    check_param_name(param.name)?
+    change(conn, "param_${param.name}", .Some(param.text), "store the parameter `${param.name}`")?
+}
+
+/// Removes a stored parameter. Removing one that is not stored is not an
+/// error.
+pub fn Connection.remove_param(conn: Connection, name: str) needs { Sys } fails { Error } {
+    check_param_name(name)?
+    change(conn, "param_$name", .None, "remove the parameter `$name`")?
+}
+
+/// Whether a parameter called `name` is stored on the connection.
+pub fn Connection.has_param(conn: Connection, name: str) -> bool needs { Sys } fails { Error } {
+    check_param_name(name)?
+    read(conn, "param_$name")? is .Some(_)
+}
+
+// chDB keeps settings and stored parameters in one namespace: a key that
+// starts with "param_" is a parameter. Each public function takes only its
+// own half, so that `set_setting("param_x", …)` is a mistake that gets an
+// answer instead of quietly storing a parameter.
+priv fn check_setting_name(name: str) fails { Error } {
+    if name.is_empty() {
+        fail Error { kind: .Argument, code: 0, message: "the setting name is empty" }
+    }
+    if std.text.starts_with(name, "param_") {
+        fail Error { kind: .Argument, code: 0, message: "`$name` names a stored parameter, not a setting; use store_param and remove_param" }
+    }
+}
+
+priv fn check_param_name(name: str) fails { Error } {
+    if name.is_empty() {
+        fail Error { kind: .Argument, code: 0, message: "the parameter name is empty" }
+    }
+}
+
+// chdb_set with `value`, or with NULL for `.None`. `doing` completes the
+// sentence "chDB refused to ..." for the error.
+priv fn change(conn: Connection, key: str, value: Option<view str>, doing: str) needs { Sys } fails { Error } {
+    let state = provide { std.mem.Arena } {
+        let c_key = c_text(key, "the name")?
+        let c_value: Option<std.ffi.CStr> = .None
+        if value is .Some(text) {
+            c_value = .Some(c_text(text, "the value")?)
+        }
+        Sys.set(ConnHandle { raw: conn.raw }, c_key, c_value)
+    }
+    if state != 0 {
+        fail Error {
+            kind: .Query,
+            code: 0,
+            message: "chDB refused to $doing. It gives no reason: the name may be unknown, the value rejected, the connection read-only, or a streaming insert open on it",
+        }
+    }
+}
+
+// chdb_get: a copy of the value, or `.None` where chDB answers NULL.
+priv fn read(conn: Connection, key: str) -> Option<str> needs { Sys } fails { Error } {
+    provide { std.mem.Arena } {
+        let c_key = c_text(key, "the name")?
+        // chDB's text is only good until the next chdb_get on this thread,
+        // so it is copied before anything else can run.
+        if Sys.get(ConnHandle { raw: conn.raw }, c_key) is .Some(text) { .Some(copy_c_text(text)) } else { .None }
+    }
+}

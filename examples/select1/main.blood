@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Stage 1: call libchdb from Blood through raw C declarations and print the
+// result of `SELECT 1`. No safe wrapper yet: every chDB handle is released by
+// hand, in the same order as the C program in c/select1.c.
+namespace select1
+
+// chDB hands out pointers to structs it owns. Blood sees each one as an opaque
+// 64-bit handle that it can pass back to C but cannot look inside.
+@repr(transparent) @derive(Copy)
+pub struct Database { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct Connection { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct QueryResult { priv raw: u64 }
+
+// One line per C function. The string after `=` is the C symbol; the same
+// names are listed under `ffi.symbols` in package.blood.
+pub extern service Chdb {
+    // chdb_state chdb_open(const char * path, const chdb_open_options * opts, chdb_database * out_db);
+    fn open(path: Option<std.ffi.CStr>, opts: Option<std.ffi.Ptr<u8>>, mut out_db: Option<Database>) -> u32 = "chdb_open";
+    // chdb_state chdb_connect_database(chdb_database db, const chdb_connect_options * opts, chdb_connection * out_conn);
+    fn connect_database(db: Database, opts: Option<std.ffi.Ptr<u8>>, mut out_conn: Option<Connection>) -> u32 = "chdb_connect_database";
+    // chdb_result * chdb_query_n(chdb_connection conn, const char * query, size_t query_len, const char * format, size_t format_len);
+    fn query_n(conn: Connection, query: [u8], format: [u8]) -> Option<QueryResult> = "chdb_query_n";
+    // const char * chdb_result_error(chdb_result * result);
+    fn result_error(r: QueryResult) -> Option<std.ffi.CStr> = "chdb_result_error";
+    // char * chdb_result_buffer(chdb_result * result);   (NULL when there is no output)
+    fn result_buffer(r: QueryResult) -> Option<std.ffi.Ptr<u8>> = "chdb_result_buffer";
+    // size_t chdb_result_length(chdb_result * result);
+    fn result_length(r: QueryResult) -> std.ffi.CSize = "chdb_result_length";
+    // void chdb_destroy_query_result(chdb_result * result);
+    fn destroy_query_result(r: QueryResult) = "chdb_destroy_query_result";
+    // void chdb_close_conn(chdb_connection * conn);
+    fn close_conn(mut conn: Option<Connection>) = "chdb_close_conn";
+    // void chdb_close_database(chdb_database * db);
+    fn close_database(mut db: Option<Database>) = "chdb_close_database";
+    // chdb_state chdb_shutdown(void);
+    fn shutdown() -> u32 = "chdb_shutdown";
+    // int usleep(useconds_t usec);   (libc)
+    fn usleep(usec: u32) -> i32 = "usleep";
+    // void * memcpy(void * dest, const void * src, size_t n);   (libc)
+    fn memcpy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> u64 = "memcpy";
+}
+
+@derive(Show)
+pub struct ChdbFailed { what: str }
+
+// Runs one query and returns a copy of its output that Blood owns.
+fn query(conn: Connection, sql: str, format: str) -> std.bytes.Bytes needs { Chdb } fails { ChdbFailed } {
+    let .Some(r) = Chdb.query_n(conn, sql, format) else {
+        fail ChdbFailed { what: "chdb_query_n returned NULL" }
+    }
+    // From here on chDB owns a result that only we can release.
+    defer Chdb.destroy_query_result(r)
+    if Chdb.result_error(r) is .Some(msg) {
+        // The message lives inside the result, so copy it before the defer runs.
+        fail ChdbFailed { what: msg.to_str() ?? "error message is not UTF-8" }
+    }
+    let n = Chdb.result_length(r).to_u64()
+    let out = std.bytes.Bytes.zeroed(n)
+    if Chdb.result_buffer(r) is .Some(src) {
+        // The buffer is not NUL-terminated: copy exactly `n` bytes.
+        let _ = Chdb.memcpy(mut out.slice_mut(0, n), src, std.ffi.CSize.from_u64(n))
+    }
+    out
+}
+
+// Opens an in-memory database, runs `SELECT 1` on one connection, and closes
+// both again before returning the copied output.
+fn select_one() -> std.bytes.Bytes needs { Chdb } fails { ChdbFailed } {
+    let db: Option<Database> = .None
+    let opened = Chdb.open(.None, .None, mut db)
+    let .Some(d) = db else {
+        fail ChdbFailed { what: "chdb_open failed with state $opened" }
+    }
+    // Registered only once there is something to close. Defers run in reverse
+    // order, so the connection below is closed before the database.
+    defer Chdb.close_database(mut db)
+
+    let conn: Option<Connection> = .None
+    let connected = Chdb.connect_database(d, .None, mut conn)
+    let .Some(c) = conn else {
+        fail ChdbFailed { what: "chdb_connect_database failed with state $connected" }
+    }
+    defer Chdb.close_conn(mut conn)
+
+    query(c, "SELECT 1", "CSV")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Chdb } {
+        let code: u8 = try { std.sys.Stdio.write_out(select_one()?)?; 0 } catch {
+            ChdbFailed { what } => { std.sys.Stdio.eprintln("select1: $what"); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("select1: cannot write to stdout"); 1 }
+        }
+        // Every connection is closed by now, so the engine's threads can be joined.
+        // chDB refuses while a background job of the connection that was just
+        // closed is still finishing, so try again after a short pause.
+        let pause: u32 = 1000
+        for _attempt in 0..8 {
+            if Chdb.shutdown() == 0 {
+                break
+            }
+            let _ = Chdb.usleep(pause)
+            pause = pause * 2
+        }
+        code
+    }
+}

@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests of query.blood against the real libchdb. No test in this package
+// calls chdb.shutdown(): after it chDB cannot start again in the same
+// process, and nothing promises that a test has a process to itself.
+
+test "SELECT 1 returns one CSV line" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let result = conn.query("SELECT 1", .CSV)?
+        defer QueryResult.close(move result)
+        assert result.len() == 2
+        assert result.rows_read() == 1
+        assert result.elapsed() >= 0.0
+        assert result.to_str()? == "1\n"
+    }
+}
+
+test "query_bytes and query_str return copies that outlive the result" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let bytes = conn.query_bytes("SELECT 1, 'two'", .CSV)?
+        let text = conn.query_str("SELECT 3", .TSV)?
+        // chDB's results are gone by now; both copies belong to Blood.
+        assert std.bytes.eq(bytes.view_of(), "1,\"two\"\n")
+        assert text == "3\n"
+    }
+}
+
+test "a syntax error is raised with ClickHouse's code and message" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let seen: Option<Error> = try {
+            let result = conn.query("SELEC 1", .CSV)?
+            QueryResult.close(move result)
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = seen else {
+            assert false
+            return
+        }
+        assert e.kind == ErrorKind.Query
+        assert e.code == 62
+        assert std.text.contains(e.message, "Syntax error")
+
+        // The failed query left nothing behind: the connection still works.
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+test "an unknown output format is an error too" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let code: i32 = try { let _ = conn.query_bytes("SELECT 1", .Named("NoSuchFormat"))?; 0 } catch { e => e.code }
+        assert code == 73
+    }
+}
+
+test "an empty result has length zero" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let result = conn.query("SELECT 1 WHERE 0", .CSV)?
+        defer QueryResult.close(move result)
+        assert result.len() == 0
+        assert result.rows_read() == 0
+        assert result.to_bytes().is_empty()
+        assert result.to_str()? == ""
+    }
+}
+
+test "statements without output succeed with an empty result" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert conn.query_bytes("CREATE TABLE t (x Int32) ENGINE = Memory", .CSV)?.is_empty()
+        assert conn.query_bytes("INSERT INTO t VALUES (1), (2), (39)", .CSV)?.is_empty()
+        assert conn.query_str("SELECT sum(x) FROM t", .CSV)? == "42\n"
+
+        // A second connection of the same database sees the table.
+        let other = db.connect()?
+        defer Connection.close(move other)
+        assert other.query_str("SELECT count() FROM t", .CSV)? == "3\n"
+    }
+}
+
+test "Japanese text survives the round trip" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert conn.query_str("SELECT '日本語のテキスト' AS s", .CSV)? == "\"日本語のテキスト\"\n"
+        // 3 characters, 9 bytes of UTF-8.
+        assert conn.query_str("SELECT lengthUTF8('日本語'), length('日本語')", .CSV)? == "3,9\n"
+        assert conn.query_bytes("SELECT '日本語'", .TSVRaw)?.len() == 10
+    }
+}
+
+test "a NUL byte in the result is copied, not treated as the end" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // The SQL contains backslash-zero; ClickHouse turns it into a NUL byte.
+        let result = conn.query("SELECT 'a\\0b'", .TSVRaw)?
+        defer QueryResult.close(move result)
+        assert result.len() == 4
+        let bytes = result.to_bytes()
+        assert std.bytes.eq(bytes.view_of(), [0x61u8, 0x00u8, 0x62u8, 0x0au8])
+        assert std.text.len(result.to_str()?) == 4
+    }
+}
+
+test "a NUL byte in the SQL text reaches chDB" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // Here the NUL byte is in the query string itself.
+        assert conn.query_str("SELECT length('a\x00b')", .CSV)? == "3\n"
+
+        // The same text through every function that also takes parameters:
+        // they hand the SQL over with its length, like `query`.
+        let p = [Param.of("n", 1u8)]
+        let result = conn.query_with_params("SELECT length('a\x00b') + {n:UInt8}", .CSV, p)?
+        defer QueryResult.close(move result)
+        assert result.to_str()? == "4\n"
+        assert conn.query_table_with_params("SELECT length('a\x00b') + {n:UInt8} AS v", p)?.get<u64>(0, 0)? == 4
+        let stream = conn.query_stream_with_params("SELECT length('a\x00b') + {n:UInt8}", .CSV, p)?
+        defer QueryStream.close(move stream)
+        let chunk = std.bytes.Bytes.new()
+        assert stream.next_into(mut chunk)?
+        assert std.bytes.eq(chunk.view_of(), "4\n")
+    }
+}
+
+test "a large result is copied completely" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let result = conn.query("SELECT number FROM numbers(100000)", .CSV)?
+        defer QueryResult.close(move result)
+        // 488890 digits plus 100000 newlines.
+        assert result.len() == 588890
+        assert result.rows_read() == 100000
+        let text = result.to_str()?
+        assert std.text.len(text) == 588890
+        assert std.text.starts_with(text, "0\n1\n2\n")
+        assert std.bytes.ends_with(text, "\n99998\n99999\n")
+    }
+}
+
+test "connections can be opened and closed repeatedly on one database" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        for i in 0..200 {
+            let conn = db.connect()?
+            // Without this defer the compiler refuses the loop: if the query
+            // failed, `?` would leave the block with `conn` still open.
+            defer Connection.close(move conn)
+            assert conn.query_str("SELECT $i", .CSV)? == "$i\n"
+        }
+    }
+}
+
+test "databases can be opened and closed repeatedly" {
+    provide { Sys } {
+        // With no other database open, every round stops and restarts the engine.
+        for i in 0..20 {
+            let db = Database.open_memory()?
+            defer Database.close(move db)
+            let conn = db.connect()?
+            defer Connection.close(move conn)
+            assert conn.query_str("SELECT $i", .CSV)? == "$i\n"
+        }
+    }
+}
+
+test "version is reported" {
+    provide { Sys } {
+        assert std.text.len(version()) > 0
+    }
+}
+
+test "parameters are bound as values, never as SQL" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // A value that would end the string literal if it were pasted into the SQL.
+        let hostile = "x'); SELECT 'injected"
+        let result = conn.query_with_params(
+            "SELECT {v:String} AS v, {n:Int64} + 1 AS n", .TSVRaw,
+            [Param.of("v", hostile), Param.of("n", 41i64)])?
+        defer QueryResult.close(move result)
+        assert result.to_str()? == "x'); SELECT 'injected\t42\n"
+    }
+}
+
+test "a Japanese parameter value arrives unchanged" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let result = conn.query_with_params(
+            "SELECT {s:String}, lengthUTF8({s:String})", .TSVRaw, [Param.of("s", "明細の集計")])?
+        defer QueryResult.close(move result)
+        assert result.to_str()? == "明細の集計\t5\n"
+    }
+}
+
+test "a query without placeholders takes an empty parameter list" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let none: Vec<Param> = Vec.new()
+        let result = conn.query_with_params("SELECT 7", .CSV, none)?
+        defer QueryResult.close(move result)
+        assert result.to_str()? == "7\n"
+    }
+}
+
+test "a missing parameter and a wrongly typed value are query errors" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let none: Vec<Param> = Vec.new()
+        let missing: Option<Error> = try {
+            let result = conn.query_with_params("SELECT {v:String}", .CSV, none)?
+            QueryResult.close(move result)
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = missing else {
+            assert false
+            return
+        }
+        assert e.kind == ErrorKind.Query
+        assert e.code != 0
+
+        let mistyped: Option<Error> = try {
+            let result = conn.query_with_params("SELECT {n:Int64}", .CSV, [Param.of("n", "not a number")])?
+            QueryResult.close(move result)
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e2) = mistyped else {
+            assert false
+            return
+        }
+        assert e2.kind == ErrorKind.Query
+    }
+}
+
+test "a NUL byte in a parameter name is refused before chDB is called" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let seen: Option<Error> = try {
+            let result = conn.query_with_params("SELECT {v:String}", .CSV, [Param.of("v\x00w", "x")])?
+            QueryResult.close(move result)
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = seen else {
+            assert false
+            return
+        }
+        assert e.kind == ErrorKind.Argument
+        assert std.text.contains(e.message, "NUL")
+    }
+}
+
+test "an error message with broken UTF-8 is kept, not dropped" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // chDB quotes the start of the bad input and cuts the first Japanese
+        // character after its first byte.
+        let message: str = try {
+            let _ = conn.query_bytes("SELECT * FROM format(CSV, 'd Date, s String', 'notadate,食費\n')", .CSV)?
+            ""
+        } catch { e => e.message }
+        assert std.text.contains(message, "notadate")
+        assert std.text.contains(message, "\u{FFFD}")
+    }
+}
+
+test "read_into replaces the contents of a reused buffer" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let buffer = std.bytes.Bytes.new()
+        // Longer, then shorter, then empty: nothing of an earlier result may remain.
+        for (sql, want) in [("SELECT 'a long first answer'", "a long first answer\n"), ("SELECT 2", "2\n"), ("SELECT 3 WHERE 0", "")] {
+            let result = conn.query(sql, .TSVRaw)?
+            defer QueryResult.close(move result)
+            result.read_into(mut buffer)
+            assert std.bytes.eq(buffer.view_of(), want)
+        }
+    }
+}

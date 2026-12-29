@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// `chdb.session`: a chDB database in a temporary directory that is removed
+/// when the session is closed.
+///
+/// A package of its own because it creates and removes directories, which
+/// `chdb` itself never does: `chdb` asks the host for nothing, and a program
+/// that depends on it alone grants it nothing. A program that wants sessions
+/// grants this package the file system, and the environment for finding the
+/// system's temporary directory:
+///
+///     Dep { name: "chdb.session", allow_ffi: true, caps: [.Fs, .Env] }
+Package {
+    name: "chdb.session"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env]
+    deps: [Dep { name: "chdb", allow_ffi: true }]
+}

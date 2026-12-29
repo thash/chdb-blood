@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// `chdb.udf`: what a program needs, beside `chdb`, to write a ClickHouse
+/// scalar function in Blood.
+///
+/// A package of its own because it defines two functions that C calls
+/// (`@c_fn`). Blood asks every program that fetches a package with such
+/// functions to approve them by name:
+///
+///     Dep { name: "chdb.udf", allow_ffi: true,
+///           allow_callbacks: ["chdb_udf_release_schema", "chdb_udf_release_array"] }
+///
+/// Keeping them here means that programs which only run queries, and depend
+/// on `chdb` alone, are not asked.
+Package {
+    name: "chdb.udf"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            // The two C functions this package defines for chDB to call.
+            "chdb_udf_release_schema",
+            "chdb_udf_release_array",
+            // libc, which those two use to free a result.
+            "memcpy",
+            "free",
+        ]
+    }
+    deps: [Dep { name: "chdb", allow_ffi: true }]
+}

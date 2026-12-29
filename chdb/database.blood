@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Opening a database, in memory or in a directory, and connecting to it.
+namespace chdb
+
+/// An open chDB database. Close it with `chdb.Database.close(move db)`.
+pub linear struct Database { priv raw: u64 }
+
+/// How to open a database. Start from `OpenOptions.memory()` or
+/// `OpenOptions.at(path)`, add what is needed, and pass the result to
+/// `Database.open_with`:
+///
+/// ```blood
+/// let db = chdb.Database.open_with(chdb.OpenOptions.at("/var/lib/app/db").with_read_only(true))?
+/// ```
+pub struct OpenOptions {
+    // `.None` asks for an in-memory database.
+    priv path: Option<str>
+    priv read_only: bool
+    priv engine_signal_handlers: bool
+    priv args: Vec<str>
+}
+
+/// Options for a private in-memory database, whose tables disappear when it
+/// is closed.
+pub fn OpenOptions.memory() -> OpenOptions {
+    OpenOptions { path: .None, read_only: false, engine_signal_handlers: false, args: [] }
+}
+
+/// Options for a database stored in the directory `path`. chDB creates the
+/// directory, and its parents, if it does not exist. A relative path is taken
+/// from the current directory.
+pub fn OpenOptions.at(path: str) -> OpenOptions {
+    OpenOptions { path: .Some(path.clone()), read_only: false, engine_signal_handlers: false, args: [] }
+}
+
+/// With `true`, every connection of the database refuses statements that
+/// change data or tables (ClickHouse's `readonly = 2`: settings can still be
+/// changed). A refused statement fails with code 164.
+pub fn OpenOptions.with_read_only(move o: OpenOptions, read_only: bool) -> OpenOptions {
+    OpenOptions { read_only, ..o }
+}
+
+/// Lets the engine write backups to, and restore them from, files under the
+/// directory `dir` (ClickHouse's `backups.allowed_path`). Without it
+/// `Connection.backup_database` fails with code 318. Like every engine-level
+/// argument, it has to be given by the open that starts the engine.
+pub fn OpenOptions.with_backup_dir(move o: OpenOptions, dir: str) -> OpenOptions {
+    o.with_arg("--backups.allowed_path=$dir")
+}
+
+/// Adds one engine-level argument in command-line form, such as
+/// `"--config-file=/etc/app/chdb.xml"`. These reach the engine only when this
+/// open starts it; an argument chDB does not know is ignored without an
+/// error. Settings of a single query belong in `ConnectOptions.with_setting`:
+/// chDB 26.12.0 does not apply them from here.
+pub fn OpenOptions.with_arg(move o: OpenOptions, arg: str) -> OpenOptions {
+    let OpenOptions { path, read_only, engine_signal_handlers, args } = move o
+    args.push(arg.clone())
+    OpenOptions { path, read_only, engine_signal_handlers, args }
+}
+
+/// Chooses whose handlers deal with fatal signals. By default (`false`) this
+/// package tells chDB not to install its own, because they replace the ones
+/// the Blood runtime uses to report a crash: with chDB's in place, a stack
+/// overflow in Blood code ends as a bare "Segmentation fault" instead of a
+/// `blood crash` report with a backtrace. With `true`, chDB installs handlers
+/// for SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGTSTP and SIGSYS
+/// when the engine starts.
+///
+/// The choice is process-wide, not per database: each open applies its own
+/// value, and switching back to `false` removes handlers chDB had installed.
+/// Removing them puts back the default action, not Blood's handlers, so a
+/// process that asked for chDB's once does without Blood's crash reports from
+/// then on.
+pub fn OpenOptions.with_engine_signal_handlers(move o: OpenOptions, enabled: bool) -> OpenOptions {
+    OpenOptions { engine_signal_handlers: enabled, ..o }
+}
+
+/// Opens a private in-memory database, starting the engine if this is the
+/// first one in the process. Its tables disappear when it is closed.
+pub fn Database.open_memory() -> Database needs { Sys } fails { Error } {
+    Database.open_with(OpenOptions.memory())?
+}
+
+/// Opens the database stored in the directory `path`, creating it if needed.
+/// Tables and their data stay on disk after the database is closed.
+///
+/// Only one process can have a directory open, read-only or not: a second one
+/// fails here. Within one process the same directory can be opened several
+/// times, and all the handles see the same tables.
+pub fn Database.open(path: str) -> Database needs { Sys } fails { Error } {
+    Database.open_with(OpenOptions.at(path))?
+}
+
+/// Opens a database as `options` describe.
+pub fn Database.open_with(options: OpenOptions) -> Database needs { Sys } fails { Error } {
+    // Applied before chdb_open, which is where a starting engine would install
+    // its handlers. See `OpenOptions.with_engine_signal_handlers`.
+    Sys.set_signal_handlers_enabled(if options.engine_signal_handlers { 1 } else { 0 })
+    // The C strings live in this arena until the block ends; chDB copies what
+    // it keeps before chdb_open returns.
+    provide { std.mem.Arena } {
+        let c_path: Option<std.ffi.CStr> = .None
+        if options.path is .Some(p) {
+            // chDB reads "" as "in memory". A caller who computed an empty path
+            // by mistake would get a database that silently loses its data.
+            if p.is_empty() {
+                fail Error {
+                    kind: .Argument,
+                    code: 0,
+                    message: "the database path is empty; use Database.open_memory for an in-memory database",
+                }
+            }
+            c_path = .Some(c_text(p, "the database path")?)
+        }
+        let argv = c_argv(options.args, "an option")?
+        defer free_argv(argv)
+        let raw = RawOpenOptions {
+            struct_size: std.mem.size_of<RawOpenOptions>().to_u32(),
+            read_only: if options.read_only { 1 } else { 0 },
+            argc: options.args.len().to_i32(),
+            argv,
+        }
+        // C writes the new handle into `slot`; it stays `.None` (NULL) on failure.
+        let slot: Option<DbHandle> = .None
+        let state = Sys.open(c_path, raw, mut slot)
+        let .Some(handle) = slot else {
+            // chdb_open reports failure as a bare state, so the message can only
+            // list what is known to cause it.
+            let message = if options.path is .Some(p) {
+                "chdb_open failed for '$p' (state $state). chDB gives no reason: the directory may be unusable or open in another process, or chdb.shutdown has already stopped the engine"
+            } else {
+                "chdb_open failed (state $state). chDB gives no reason; the engine cannot start again after chdb.shutdown"
+            }
+            fail Error { kind: .Open, code: 0, message }
+        }
+        Database { raw: handle.raw }
+    }
+}
+
+/// How to open a connection. Start from `ConnectOptions.default()`:
+///
+/// ```blood
+/// let conn = db.connect_with(chdb.ConnectOptions.default()
+///     .with_setting("max_threads", "4")
+///     .with_restricted_filesystem())?
+/// ```
+pub struct ConnectOptions {
+    priv read_only: bool
+    priv args: Vec<str>
+}
+
+/// The options `Database.connect` uses: read-write, chDB's default settings.
+pub fn ConnectOptions.default() -> ConnectOptions {
+    ConnectOptions { read_only: false, args: [] }
+}
+
+/// With `true`, this connection refuses statements that change data or
+/// tables, as `OpenOptions.with_read_only` does for a whole database.
+pub fn ConnectOptions.with_read_only(move o: ConnectOptions, read_only: bool) -> ConnectOptions {
+    ConnectOptions { read_only, ..o }
+}
+
+/// Starts the connection with the ClickHouse setting `name` set to `value`,
+/// as if its first statement were `SET name = value`. chDB refuses the
+/// connection if it rejects the value; a name it does not know is ignored.
+pub fn ConnectOptions.with_setting(move o: ConnectOptions, name: str, value: str) -> ConnectOptions {
+    o.with_arg("--$name=$value")
+}
+
+/// Denies this connection's SQL the local files and programs it could reach:
+/// `file()`, `INTO OUTFILE`, executable functions and the rest of the list in
+/// chdb.h. Its queries then run as the user `chdb_restricted_local_filesystem`,
+/// and a denied query fails with code 497. Nothing on the connection can lift
+/// it later. chdb.h is explicit that this is not a sandbox.
+pub fn ConnectOptions.with_restricted_filesystem(move o: ConnectOptions) -> ConnectOptions {
+    o.with_arg("--restrict_local_filesystem_access=1")
+}
+
+/// Adds one argument in command-line form, such as `"--user=reader"`. chDB
+/// ignores an argument it does not know.
+pub fn ConnectOptions.with_arg(move o: ConnectOptions, arg: str) -> ConnectOptions {
+    let ConnectOptions { read_only, args } = move o
+    args.push(arg.clone())
+    ConnectOptions { read_only, args }
+}
+
+/// Opens a new session on this database. Connections of one database see the
+/// same tables but keep their own settings and temporary tables.
+pub fn Database.connect(db: Database) -> Connection needs { Sys } fails { Error } {
+    db.connect_with(ConnectOptions.default())?
+}
+
+/// Opens a new session on this database as `options` describe.
+pub fn Database.connect_with(db: Database, options: ConnectOptions) -> Connection needs { Sys } fails { Error } {
+    provide { std.mem.Arena } {
+        let argv = c_argv(options.args, "an option")?
+        defer free_argv(argv)
+        let raw = RawConnectOptions {
+            struct_size: std.mem.size_of<RawConnectOptions>().to_u32(),
+            read_only: if options.read_only { 1 } else { 0 },
+            argc: options.args.len().to_i32(),
+            argv,
+        }
+        let slot: Option<ConnHandle> = .None
+        let state = Sys.connect_database(DbHandle { raw: db.raw }, raw, mut slot)
+        let .Some(handle) = slot else {
+            fail Error {
+                kind: .Connect,
+                code: 0,
+                message: "chdb_connect_database failed (state $state). chDB gives no reason: a setting value it rejects, an unknown user or a wrong password are the documented causes",
+            }
+        }
+        Connection { raw: handle.raw, interrupt: std.sync.Shared.new_mutex(handle.raw) }
+    }
+}
+
+/// Closes the database. Connections opened from it keep working until they are
+/// closed themselves; the engine stops when the last one is gone.
+pub fn Database.close(move db: Database) needs { Sys } {
+    let Database { raw } = move db
+    // chdb_close_database takes the address of the handle and clears it.
+    let slot: Option<DbHandle> = .Some(DbHandle { raw })
+    Sys.close_database(mut slot)
+}

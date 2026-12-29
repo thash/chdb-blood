@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// `chdb`: safe bindings to chDB, the in-process ClickHouse engine.
+///
+/// Trust boundary: `ffi` links the native `libchdb` shared library, which runs
+/// with the privileges of the host process. A package that depends on this one
+/// opts in with `Dep { name: "chdb", allow_ffi: true }` and wires
+/// `provide { chdb.Sys }` at a root (`main` or a test).
+Package {
+    name: "chdb"
+    version: "0.1.0"
+    // This package asks the host for nothing: no files, network, clock or
+    // environment of its own. What chDB does inside its C library is outside
+    // Blood's capability checks, which is what `allow_ffi` is consent to.
+    caps: []
+    // Tests only: a temporary directory for the databases that are stored on
+    // disk, /proc/self/status to see which signals are caught, and threads
+    // for the tests that use chDB from several tasks at once.
+    test_caps: [.Fs, .Env, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "chdb_version",
+            "chdb_engine_version",
+            "chdb_set_signal_handlers_enabled",
+            "chdb_reset_signal_handlers",
+            "chdb_open",
+            "chdb_close_database",
+            "chdb_connect_database",
+            "chdb_close_conn",
+            "chdb_interrupt",
+            "chdb_set",
+            "chdb_get",
+            "chdb_query_n",
+            "chdb_query_with_params_n",
+            "chdb_stream_query_n",
+            "chdb_stream_query_with_params_n",
+            "chdb_stream_fetch_result",
+            "chdb_stream_cancel_query",
+            "chdb_destroy_query_result",
+            "chdb_stream_insert_n",
+            "chdb_stream_insert_with_params_n",
+            "chdb_stream_append",
+            "chdb_stream_done",
+            "chdb_stream_cancel_insert",
+            "chdb_stream_insert_error",
+            "chdb_destroy_insert_stream",
+            "chdb_result_error",
+            "chdb_result_error_code",
+            "chdb_result_buffer",
+            "chdb_result_length",
+            "chdb_result_rows_read",
+            "chdb_result_bytes_read",
+            "chdb_result_storage_rows_read",
+            "chdb_result_storage_bytes_read",
+            "chdb_result_rows_written",
+            "chdb_result_bytes_written",
+            "chdb_result_elapsed",
+            "chdb_query_columns_n",
+            "chdb_query_columns_with_params_n",
+            "chdb_result_column_count",
+            "chdb_result_column_name",
+            "chdb_result_column_type",
+            "chdb_result_row_count",
+            "chdb_result_chunk_count",
+            "chdb_result_column",
+            "chdb_column_layout",
+            "chdb_column_row_count",
+            "chdb_column_value_width",
+            "chdb_column_values",
+            "chdb_column_offsets",
+            "chdb_column_null_map",
+            "chdb_column_type",
+            "chdb_column_child_count",
+            "chdb_column_child",
+            "chdb_column_child_name",
+            "chdb_create_scalar_function",
+            "chdb_drop_scalar_function",
+            "chdb_backup_database_n",
+            "chdb_restore_database_n",
+            "chdb_classify_query_n",
+            "chdb_register_table",
+            "chdb_unregister_table",
+            "chdb_shutdown",
+            // libc, for copying out of chDB's memory and for the few C arrays
+            // this package has to build.
+            "memcpy",
+            "strlen",
+            "usleep",
+            "malloc",
+            "free",
+        ]
+        common: Link {
+            // `m`, `pthread` and `dl` are what the static libchdb.a needs
+            // beside itself; with the shared libchdb.so they change nothing.
+            // Naming them here is what lets the same package link either:
+            // the linker takes libchdb.so if /usr/local/lib has one, and
+            // libchdb.a if it has only that.
+            libs: ["chdb", "m", "pthread", "dl"]
+            // libchdb is installed in /usr/local/lib, which Blood's linker
+            // does not search by default.
+            ld_flags: ["-L/usr/local/lib"]
+        }
+    }
+    deps: [Dep { name: "decimal", source: .Blood }]
+}

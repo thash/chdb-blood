@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Reaching into a table's buffers, around the checked readers.
+//
+// expect: sealed_field_read
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    defer chdb.Connection.close(move conn)
+    let table = conn.query_table("SELECT 1")?
+    let _ = table.columns.len()
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

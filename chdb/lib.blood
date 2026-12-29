@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Safe bindings to chDB, the in-process ClickHouse engine.
+///
+/// chDB allocates everything it hands out: the engine, databases, connections,
+/// results and error messages. This package turns each chDB handle into a
+/// `linear` Blood value, which the compiler requires to be closed exactly once:
+///
+/// - forgetting to close one is refused (`linear_not_consumed`);
+/// - closing one twice, or using it after closing, is refused (`use_after_move`).
+///
+/// Result bytes are always copied into memory that Blood owns before a caller
+/// sees them, so no pointer into chDB's memory ever leaves this package.
+///
+/// ```blood
+/// provide { chdb.Sys } {
+///     let db = chdb.Database.open_memory()?
+///     defer chdb.Database.close(move db)
+///     let conn = db.connect()?
+///     defer chdb.Connection.close(move conn)
+///     let csv = conn.query_bytes("SELECT 1", .CSV)?
+/// }
+/// ```
+///
+/// Keep one `Database` open for as long as the program needs chDB. The engine
+/// starts with the first database and stops when the last database and
+/// connection are closed; chdb.h warns against restarting it many times.
+///
+/// Where things are:
+///
+/// | File | What it has |
+/// |---|---|
+/// | sys.blood | every C declaration, private to the package |
+/// | database.blood | `Database`, and the options for opening and connecting |
+/// | query.blood | `Connection`, `QueryResult`: a statement in, serialized output out |
+/// | stream.blood | `QueryStream`: the output one chunk at a time |
+/// | settings.blood | settings and stored parameters of a connection, without SQL |
+/// | interrupt.blood | `Interrupter`: stopping a running query from another task |
+/// | format.blood | `Format`: the names of the input and output formats |
+/// | params.blood | `Param`: values for the `{name:Type}` placeholders of a statement |
+/// | table.blood, cells.blood, derive.blood | `Table`, `Column`, `Row`: results as typed values and structs |
+/// | insert.blood | `InsertStream`: rows pushed into an INSERT in pieces |
+/// | values.blood, host.blood | `ColumnValues`, `HostTable`: Blood values registered as a table that SQL reads |
+/// | admin.blood | backup, restore, and classifying a statement without running it |
+/// | scalar.blood, scalar_arguments.blood, scalar_result.blood | SQL functions written in Blood (with the package `chdb.udf`) |
+///
+/// Values that come from outside the program belong in `query_with_params`,
+/// not in the SQL text.
+///
+/// Tasks on other threads can use chDB too (`provide { std.tasks.PoolTasks }`).
+/// Each handle is held by one task at a time, which the compiler enforces:
+/// a connection goes to another task whole, through a `std.sync.Channel`, and
+/// a task can hand back what it made, a `QueryResult` or a `Table`, as its
+/// result. Two tasks that both want to query use two connections; chDB runs
+/// the calls on one connection one after another anyway. The one thing that
+/// is shared is an `Interrupter`.
+namespace chdb
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Which step failed.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The engine or a database could not be opened.
+    Open
+    /// A connection could not be created.
+    Connect
+    /// A query was rejected or failed while running.
+    Query
+    /// An argument could not be handed to chDB; no query was run.
+    Argument
+    /// The query ran, but its result does not fit the Blood type asked for.
+    Decode
+}
+
+/// A chDB failure.
+///
+/// For `.Query`, `code` is ClickHouse's error code (62 for a syntax error) and
+/// `message` is ClickHouse's own text; `code` is 0 in the rare case that chDB
+/// gave neither. For the other kinds chDB reports no detail, so `code` is 0
+/// and `message` says what went wrong on this side.
+///
+/// The fields are public: a failure is data for the caller to match on, and
+/// nothing in this package depends on what an `Error` holds once it is raised.
+@derive(Show)
+pub struct Error {
+    kind: ErrorKind
+    code: i32
+    message: str
+}
+
+// ---------------------------------------------------------------------------
+// Plumbing shared by the files of this package
+// ---------------------------------------------------------------------------
+
+// Turns what a query function returned into a `QueryResult`, or releases it and
+// raises the error it carries.
+priv fn checked(returned: Option<ResultHandle>) -> QueryResult needs { Sys } fails { Error } {
+    let .Some(handle) = returned else {
+        fail Error { kind: .Query, code: 0, message: "chDB returned no result" }
+    }
+    if take_error(handle) is .Some(e) {
+        Sys.destroy_query_result(handle)
+        fail e
+    }
+    QueryResult { raw: handle.raw }
+}
+
+// Copies the error out of a result, if it carries one. The result itself is
+// left for the caller to release.
+//
+// With chDB 26.12.0, an error raised outside the plain query functions (a
+// columnar query, registering a scalar function) is reported with the
+// catch-all code 1002 although its message starts with the real one
+// ("Code: 62. DB::Exception: ..."), which is also the code the same mistake
+// gets through `query`. The number is taken from the message in exactly that
+// case, so that `code` says what went wrong and not which function was used.
+priv fn take_error(handle: ResultHandle) -> Option<Error> needs { Sys } {
+    let .Some(text) = Sys.result_error(handle) else {
+        return .None
+    }
+    let message = copy_c_text(text)
+    let code = Sys.result_error_code(handle)
+    if code == CATCH_ALL_CODE {
+        let real = code_in_message(message)
+        if real != 0 {
+            code = real
+        }
+    }
+    .Some(Error { kind: .Query, code, message })
+}
+
+// The code chDB reports when it has no ClickHouse error code at hand.
+priv const CATCH_ALL_CODE: i32 = 1002
+
+// Copies the NUL-terminated text at `text` into a string that Blood owns.
+priv fn copy_c_text(text: std.ffi.Ptr<u8>) -> str needs { Sys } {
+    let n = Sys.strlen(text).to_u64()
+    let copy = std.bytes.Bytes.zeroed(n)
+    if n > 0 {
+        let _ = Sys.memcpy(mut copy.slice_mut(0, n), text, std.ffi.CSize.from_u64(n))
+    }
+    // chDB quotes a few bytes of the offending input and can cut a multi-byte
+    // character in half, so invalid UTF-8 becomes U+FFFD instead of costing
+    // the whole message.
+    std.text.from_utf8_lossy(copy.view_of())
+}
+
+// The ClickHouse error code at the start of a message that reads
+// "Code: N. DB::Exception: ...", or 0 if it does not start that way. Some chDB
+// functions report an error only as text, or with the catch-all code 1002
+// beside it; the number in the text is then the one that says what happened.
+priv fn code_in_message(message: str) -> i32 {
+    try {
+        let rest = std.text.strip_prefix(message, "Code: ")?
+        // Only reached for a failed statement, so splitting the whole message
+        // to get at its first piece costs nothing that matters.
+        let parts = std.text.split(rest, ".")
+        std.num.parse_i32(parts[0])?
+    } catch {
+        std.NotFound { .. } => 0
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+// Copies `s` into the arena as a NUL-terminated C string. A NUL byte inside
+// `s` is refused rather than passed on: C would take the text to end there,
+// and the rest would be dropped without a word.
+priv fn c_text(s: str, what: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    try { std.ffi.CStr.from_str(s)? } catch {
+        std.Malformed { .. } => {
+            fail Error { kind: .Argument, code: 0, message: "$what contains a NUL byte, which cannot be passed to chDB there" }
+        }
+    }
+}
+
+// A C array of strings (`const char * const *`) for a struct field: the
+// address of an array that holds the addresses of NUL-terminated copies of
+// `args`, or 0 (NULL) when there are none. `what` names one element for the
+// error about a NUL byte in it.
+//
+// The copies live in the arena. The array itself is a malloc block and not a
+// Blood buffer, because its address has to be stored in a struct and Blood
+// gives out the address of a buffer only for the duration of one argument.
+// The caller releases it with `free_argv` once chDB has returned.
+priv fn c_argv(args: [str], what: str) -> u64 needs { Sys, std.mem.Arena } fails { Error } {
+    if args.len() == 0 {
+        return 0
+    }
+    let addresses: Vec<u64> = Vec.with_capacity(args.len())
+    for a in args {
+        addresses.push(c_text(a, what)?.as_ptr())
+    }
+    // One pointer is 8 bytes on every target this package supports.
+    let bytes = std.ffi.CSize.from_u64(args.len() * 8)
+    let .Some(block) = Sys.malloc(bytes) else {
+        fail Error { kind: .Argument, code: 0, message: "out of memory while preparing a call into chDB" }
+    }
+    let _ = Sys.copy_words_to_block(block, addresses, bytes)
+    block.raw
+}
+
+// Releases what `c_argv` returned; 0 is the array that was never allocated.
+priv fn free_argv(address: u64) needs { Sys } {
+    if address != 0 {
+        Sys.free(CBlock { raw: address })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Library-wide functions
+// ---------------------------------------------------------------------------
+
+/// Version of the linked chDB library, such as "26.12.0".
+pub fn version() -> str needs { Sys } {
+    Sys.version().to_str() ?? ""
+}
+
+/// Version of the ClickHouse engine inside the linked chDB, such as
+/// "26.12.1.1". Reading it does not start the engine.
+pub fn engine_version() -> str needs { Sys } {
+    Sys.engine_version().to_str() ?? ""
+}
+
+/// Puts back the default action for every signal chDB installed a handler
+/// for; signals it never touched keep the handler they have. Only needed
+/// after opening a database with
+/// `OpenOptions.with_engine_signal_handlers(true)`: otherwise chDB installs
+/// none.
+pub fn reset_signal_handlers() needs { Sys } {
+    Sys.reset_signal_handlers()
+}
+
+/// Stops the engine and joins every thread chDB started. Call it once, last,
+/// after every database, connection, result and stream is closed; chDB cannot
+/// start again in this process afterwards. Returns false if something is still
+/// open or a thread could not be stopped.
+pub fn shutdown() -> bool needs { Sys } {
+    // Right after the last connection closes, one of its background jobs can
+    // still be finishing, and chDB then refuses to stop. Under load this was
+    // seen in 2 to 3 runs out of 100, and a second attempt a millisecond later
+    // always succeeded; chdb.h documents calling again as a retry. The pauses
+    // double from 1 ms, about an eighth of a second in all before giving up.
+    let pause: u32 = 1000
+    for _attempt in 0..8 {
+        if Sys.shutdown() == 0 {
+            return true
+        }
+        let _ = Sys.usleep(pause)
+        pause = pause * 2
+    }
+    false
+}

@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tests for scalar functions, written as a program that uses `chdb` and
+/// `chdb.udf` from outside, the way any other program would. Not a library.
+Package {
+    name: "udf_tests"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["udf_tests_*"] }
+    deps: [
+        Dep { name: "chdb", allow_ffi: true },
+        // A program that fetches `chdb.udf` instead of sharing a workspace with
+        // it also writes: allow_callbacks: ["chdb_udf_release_schema", "chdb_udf_release_array"]
+        Dep { name: "chdb.udf", allow_ffi: true },
+        Dep { name: "decimal", source: .Blood },
+    ]
+}

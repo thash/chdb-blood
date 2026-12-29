@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// The arguments of a scalar function call, copied out of the Arrow arrays
+/// chDB passes into a `Table`.
+///
+/// Copied, not viewed in place: a `Table` is a value Blood owns, so the
+/// function's body can keep it, slice it or return parts of it without any
+/// rule about how long chDB's memory stays valid. chDB frees the arrays when
+/// the entry point returns.
+namespace chdb
+
+/// Copies the arguments of a call into a `Table` with one column per
+/// argument, named `c0`, `c1` and so on, and one row per row of the block.
+/// The cells are read like those of a query result, with `Table.get<T>`.
+///
+/// What each ClickHouse type arrives as differs a little from a query result,
+/// because the values pass through Arrow: Bool is a UInt8, Date is a Date32,
+/// DateTime counts seconds in 64 bits, Decimal is at least 128 bits wide, and
+/// Enum and 128-bit and wider integers are text. `Table.get<T>` reads all of
+/// these as the same Blood types as before, except that Enum reads as `str`.
+pub fn read_arguments(schema: ArgumentSchema, arguments: Arguments) -> Table needs { Sys } fails { Error } {
+    let root = import_column("arguments", schema.raw, arguments.raw, 0, .None, 0)?
+    if root.kind != Kind.Tuple {
+        fail decode_error("chDB passed the arguments as ${root.type_name}, not as a struct of arrays")
+    }
+    let Column { children, rows, .. } = move root
+    Table { columns: children, rows }
+}
+
+// The NUL-terminated text at `at`; empty for a NULL pointer.
+priv fn c_text_at(at: u64) -> str needs { Sys } {
+    if at == 0 {
+        return ""
+    }
+    let n = Sys.strlen_at(Address { raw: at }).to_u64()
+    let copy = std.bytes.Bytes.zeroed(n)
+    if n > 0 {
+        let _ = Sys.load_bytes(mut copy.slice_mut(0, n), Address { raw: at }, std.ffi.CSize.from_u64(n))
+    }
+    std.text.from_utf8_lossy(copy.view_of())
+}
+
+// `count` pointers read from the C array at `at`.
+priv fn words_at(at: u64, count: u64) -> Vec<u64> needs { Sys } {
+    let words: Vec<u64> = Vec.filled(count, 0)
+    if count > 0 && at != 0 {
+        let _ = Sys.load_words(mut words.slice_mut(0, count), Address { raw: at }, std.ffi.CSize.from_u64(count * 8))
+    }
+    words
+}
+
+// `n` bytes read from C memory at `at`.
+priv fn bytes_at(at: u64, n: u64) -> std.bytes.Bytes needs { Sys } {
+    let out = std.bytes.Bytes.zeroed(n)
+    if n > 0 && at != 0 {
+        let _ = Sys.load_bytes(mut out.slice_mut(0, n), Address { raw: at }, std.ffi.CSize.from_u64(n))
+    }
+    out
+}
+
+// What an Arrow format string says about a column of fixed-width values.
+priv struct FixedFormat {
+    kind: Kind
+    signed: bool
+    width: u64
+    scale: u8
+    type_name: str
+}
+
+// The fixed-width layout that `format` names, if it names one. The letters
+// are those of the Arrow C Data Interface.
+priv fn fixed_format(format: str) -> Option<FixedFormat> {
+    if format == "c" { return .Some(FixedFormat { kind: .Int, signed: true, width: 1, scale: 0, type_name: "Int8" }) }
+    if format == "s" { return .Some(FixedFormat { kind: .Int, signed: true, width: 2, scale: 0, type_name: "Int16" }) }
+    if format == "i" { return .Some(FixedFormat { kind: .Int, signed: true, width: 4, scale: 0, type_name: "Int32" }) }
+    if format == "l" { return .Some(FixedFormat { kind: .Int, signed: true, width: 8, scale: 0, type_name: "Int64" }) }
+    if format == "C" { return .Some(FixedFormat { kind: .UInt, signed: false, width: 1, scale: 0, type_name: "UInt8" }) }
+    if format == "S" { return .Some(FixedFormat { kind: .UInt, signed: false, width: 2, scale: 0, type_name: "UInt16" }) }
+    if format == "I" { return .Some(FixedFormat { kind: .UInt, signed: false, width: 4, scale: 0, type_name: "UInt32" }) }
+    if format == "L" { return .Some(FixedFormat { kind: .UInt, signed: false, width: 8, scale: 0, type_name: "UInt64" }) }
+    if format == "f" { return .Some(FixedFormat { kind: .Float, signed: false, width: 4, scale: 0, type_name: "Float32" }) }
+    if format == "g" { return .Some(FixedFormat { kind: .Float, signed: false, width: 8, scale: 0, type_name: "Float64" }) }
+    // Days since the epoch in 32 signed bits: both Date and Date32.
+    if format == "tdD" { return .Some(FixedFormat { kind: .Date, signed: true, width: 4, scale: 0, type_name: "Date32" }) }
+    // Timestamps and times: a unit letter, then for a timestamp ":" and a zone.
+    if std.text.starts_with(format, "ts") && format.len() >= 3 {
+        if unit_scale(format, 2) is .Some(scale) {
+            return .Some(FixedFormat { kind: .DateTime, signed: true, width: 8, scale, type_name: "DateTime64($scale)" })
+        }
+    }
+    if std.text.starts_with(format, "tt") && format.len() == 3 {
+        if unit_scale(format, 2) is .Some(scale) {
+            // Seconds and milliseconds are 32 bits wide, the finer units 64.
+            let width: u64 = if scale <= 3 { 4 } else { 8 }
+            return .Some(FixedFormat { kind: .Time, signed: true, width, scale, type_name: "Time64($scale)" })
+        }
+    }
+    // "d:precision,scale" is 128 bits wide; "d:precision,scale,bits" says its width.
+    if std.text.starts_with(format, "d:") {
+        let numbers = format[2..format.len()].clone()
+        let parts = std.text.split(numbers, ",")
+        if parts.len() != 2 && parts.len() != 3 {
+            return .None
+        }
+        let precision = parts[0].clone()
+        let scale: u8 = std.num.parse_u8(parts[1]) ?? 255
+        let bits: u64 = if parts.len() == 3 { std.num.parse_u64(parts[2]) ?? 0 } else { 128 }
+        if scale == 255 || !(bits == 32 || bits == 64 || bits == 128 || bits == 256) {
+            return .None
+        }
+        return .Some(FixedFormat { kind: .Decimal, signed: true, width: bits / 8, scale, type_name: "Decimal($precision, $scale)" })
+    }
+    // "w:N": N bytes per value.
+    if std.text.starts_with(format, "w:") {
+        let digits = format[2..format.len()].clone()
+        let width: u64 = std.num.parse_u64(digits) ?? 0
+        if width == 0 {
+            return .None
+        }
+        return .Some(FixedFormat { kind: .Bytes, signed: false, width, scale: 0, type_name: "FixedString($width)" })
+    }
+    .None
+}
+
+// The decimal digits of the time unit letter at `at`: s, m, u, n.
+priv fn unit_scale(format: str, at: u64) -> Option<u8> {
+    // Compared as a byte: slicing one byte out of text would trap if a format
+    // that is not plain ASCII ever arrived here.
+    let unit = byte_at(format, at)
+    if unit == 115 { return .Some(0) }
+    if unit == 109 { return .Some(3) }
+    if unit == 117 { return .Some(6) }
+    if unit == 110 { return .Some(9) }
+    .None
+}
+
+// Copies rows [first, first + count) of the Arrow array at `array_at`, whose
+// type the schema at `schema_at` gives, into a `Column`. `count` of `.None`
+// means every row from `first` on. Children of lists and structs are copied
+// by calling this again.
+priv fn import_column(name: str, schema_at: u64, array_at: u64, first: u64, count: Option<u64>, depth: u64) -> Column needs { Sys } fails { Error } {
+    if depth > 32 {
+        fail decode_error("argument `$name` is nested more than 32 levels deep")
+    }
+    if schema_at == 0 || array_at == 0 {
+        fail decode_error("chDB passed no data for `$name`")
+    }
+    let schema = load_schema_at(schema_at)
+    let array = load_array_at(array_at)
+    if schema.release == 0 || array.release == 0 {
+        fail decode_error("the data chDB passed for `$name` was already released")
+    }
+    if array.length < 0 || array.offset < 0 || array.n_buffers < 0 || array.n_children < 0 {
+        fail decode_error("the Arrow array for `$name` has a negative size")
+    }
+    if array.dictionary != 0 {
+        fail decode_error("`$name` is dictionary-encoded, which this package does not read")
+    }
+    let length = array.length.cast_unsigned()
+    if first > length {
+        fail decode_error("`$name` has $length rows, fewer than the $first its parent skips")
+    }
+    let rows = count ?? (length - first)
+    if first + rows > length {
+        fail decode_error("`$name` has $length rows, fewer than its parent needs")
+    }
+    // Where the wanted rows start in the buffers.
+    let start = array.offset.cast_unsigned() + first
+    let format = c_text_at(schema.format)
+    let buffers = words_at(array.buffers, array.n_buffers.cast_unsigned())
+    let child_schemas = words_at(schema.children, schema.n_children.cast_unsigned())
+    let child_arrays = words_at(array.children, array.n_children.cast_unsigned())
+    if child_schemas.len() != child_arrays.len() {
+        fail decode_error("the schema and the data of `$name` disagree about its children")
+    }
+
+    // Arrow marks values with one bit per row, 1 for a value; a Column marks
+    // NULLs with one byte per row.
+    let nulls = std.bytes.Bytes.new()
+    if buffers.len() > 0 && buffers[0] != 0 && array.null_count != 0 {
+        let bits = bytes_at(buffers[0] + start / 8, (start % 8 + rows + 7) / 8)
+        nulls.resize(rows, 0)
+        for i in 0..rows {
+            let bit = start % 8 + i
+            if (bits.view_of()[bit / 8] >> (bit % 8).to_u8()) & 1 == 0 {
+                nulls.set(i, 1)
+            }
+        }
+    }
+
+    let column = Column {
+        name: name.clone(),
+        type_name: "",
+        kind: .Unknown,
+        signed: false,
+        width: 0,
+        scale: 0,
+        rows,
+        values: std.bytes.Bytes.new(),
+        offsets: Vec.new(),
+        nulls,
+        children: Vec.new(),
+    }
+
+    if fixed_format(format) is .Some(fixed) {
+        if buffers.len() < 2 {
+            fail decode_error("`$name` has no value buffer")
+        }
+        column.kind = fixed.kind
+        column.signed = fixed.signed
+        column.width = fixed.width
+        column.scale = fixed.scale
+        column.type_name = fixed.type_name
+        column.values = bytes_at(buffers[1] + start * fixed.width, rows * fixed.width)
+        return column
+    }
+    if format == "b" {
+        // One bit per value, expanded to the one byte per value that Bool is.
+        if buffers.len() < 2 {
+            fail decode_error("`$name` has no value buffer")
+        }
+        let bits = bytes_at(buffers[1] + start / 8, (start % 8 + rows + 7) / 8)
+        column.kind = .Bool
+        column.width = 1
+        column.type_name = "Bool"
+        column.values.resize(rows, 0)
+        for i in 0..rows {
+            let bit = start % 8 + i
+            column.values.set(i, (bits.view_of()[bit / 8] >> (bit % 8).to_u8()) & 1)
+        }
+        return column
+    }
+    let text = format == "u" || format == "z" || format == "U" || format == "Z"
+    let list = format == "+l" || format == "+L" || format == "+m"
+    if text || list {
+        if buffers.len() < 2 {
+            fail decode_error("`$name` has no offsets")
+        }
+        // 32-bit offsets, or 64-bit for the "large" types.
+        let wide = format == "U" || format == "Z" || format == "+L"
+        let step: u64 = if wide { 8 } else { 4 }
+        let raw = bytes_at(buffers[1] + start * step, (rows + 1) * step)
+        let offsets: Vec<u64> = Vec.with_capacity(rows + 1)
+        for i in 0..(rows + 1) {
+            let at = if wide {
+                std.bytes.load_i64_le(raw.view_of(), i * 8)
+            } else {
+                std.bytes.load_i32_le(raw.view_of(), i * 4).to_i64()
+            }
+            if at < 0 || (i > 0 && at.cast_unsigned() < offsets[i - 1]) {
+                fail decode_error("`$name` has offsets that go backwards")
+            }
+            offsets.push(at.cast_unsigned())
+        }
+        if text {
+            if buffers.len() < 3 {
+                fail decode_error("`$name` has no bytes")
+            }
+            // Only the bytes of the wanted rows are copied, so the offsets
+            // are moved to start at 0.
+            let base = offsets[0]
+            column.values = bytes_at(buffers[2] + base, offsets[rows] - base)
+            for i in 0..(rows + 1) {
+                offsets[i] = offsets[i] - base
+            }
+            column.kind = .Text
+            column.type_name = if format == "u" || format == "U" { "String" } else { "String (as bytes)" }
+            column.offsets = offsets
+            return column
+        }
+        if child_arrays.len() != 1 {
+            fail decode_error("list `$name` has ${child_arrays.len()} children instead of 1")
+        }
+        // The offsets count rows of the child, so the child is copied whole.
+        let child = import_column("$name[]", child_schemas[0], child_arrays[0], 0, .None, depth + 1)?
+        if offsets[rows] > child.rows {
+            fail decode_error("list `$name` points past the end of its elements")
+        }
+        column.kind = if format == "+m" { .Map } else { .Array }
+        column.type_name = if format == "+m" { "Map" } else { "Array(${child.type_name})" }
+        column.offsets = offsets
+        column.children.push(child)
+        return column
+    }
+    if format == "+s" {
+        let fields = ""
+        for k in 0..child_arrays.len() {
+            let element = c_text_at(load_schema_at(child_schemas[k]).name)
+            let child_name = if depth == 0 {
+                // The arguments themselves: chDB names them c0, c1, ...
+                if element.is_empty() { "c$k" } else { element }
+            } else if element.is_empty() {
+                "$name.$k"
+            } else {
+                "$name.$element"
+            }
+            // Row i of a struct is row i of each child, after the struct's
+            // own offset.
+            let child = import_column(child_name, child_schemas[k], child_arrays[k], start, .Some(rows), depth + 1)?
+            if k > 0 {
+                fields.push(", ")
+            }
+            fields.push(child.type_name)
+            column.children.push(child)
+        }
+        column.kind = .Tuple
+        column.type_name = "Tuple($fields)"
+        return column
+    }
+    fail decode_error("`$name` has the Arrow type `$format`, which this package does not read")
+}

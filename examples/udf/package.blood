@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+Package {
+    name: "udf_example"
+    version: "0.1.0"
+    entry: "udf_example.main"
+    caps: [.Stdio]
+    // The C name of the entry point this program defines for chDB to call.
+    ffi: Ffi { symbols: ["udf_example_fiscal_quarter"] }
+    deps: [
+        Dep { name: "chdb", allow_ffi: true },
+        // Outside this workspace, a program that fetches `chdb.udf` also
+        // approves the two C callbacks it defines:
+        //   allow_callbacks: ["chdb_udf_release_schema", "chdb_udf_release_array"]
+        Dep { name: "chdb.udf", allow_ffi: true },
+    ]
+}

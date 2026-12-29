@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb.session
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+}
+
+// What a failed step said, or "" if all of `steps` went through. A session
+// is linear, so a test cannot leave through `?` while it holds one; the
+// steps run here and the test closes the session whatever they did.
+priv fn went_wrong(session: Session, steps: Session -> Result<(), chdb.Error>) -> str {
+    match steps(session) {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+priv fn fill_events(session: Session) needs { chdb.Sys, std.sys.Fs } fails { chdb.Error } {
+    let conn = session.connection()
+    let _ = conn.query_bytes("CREATE TABLE events (id UInt64, name String) ENGINE = MergeTree ORDER BY id", .CSV)?
+    let _ = conn.query_bytes("INSERT INTO events SELECT number, toString(number) FROM numbers(100000)", .CSV)?
+    if !std.bytes.eq(conn.query_bytes("SELECT count(), max(name) FROM events", .CSV)?.view_of(), "100000,\"99999\"\n") {
+        fail chdb.Error { kind: .Decode, code: 0, message: "the table does not hold what was inserted" }
+    }
+    // The data is in the session's directory, not only in memory.
+    let path = session.path()
+    if !is_dir("$path/store") && !is_dir("$path/data") {
+        fail chdb.Error { kind: .Decode, code: 0, message: "nothing was written under $path" }
+    }
+}
+
+test "a session keeps its tables on disk and takes them along when it is closed" {
+    provide { chdb.Sys, std.sys.Host } {
+        let session = Session.temporary()?
+        let path = session.path()
+        assert is_dir(path)
+        let problem = went_wrong(session) { s => try fill_events(s) }
+        Session.close_checked(move session)?
+        assert problem == ""
+        assert !is_dir(path)
+    }
+}
+
+test "sessions do not see each other, and one in a given directory lives there" {
+    provide { chdb.Sys, std.sys.Host } {
+        let base = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move base)
+
+        let first = Session.temporary_in(base.path())?
+        defer Session.close(move first)
+        let second = Session.temporary_in(base.path())?
+        defer Session.close(move second)
+        assert first.path() != second.path()
+        assert std.text.starts_with(first.path(), base.path())
+
+        let _ = first.connection().query_bytes("CREATE TABLE only_here (x UInt8) ENGINE = MergeTree ORDER BY x", .CSV)?
+        // 60 is UNKNOWN_TABLE.
+        let code: i32 = try { let _ = second.connection().query_bytes("SELECT * FROM only_here", .CSV)?; 0 } catch { e => e.code }
+        assert code == 60
+    }
+}
+
+priv fn fill_kept(session: Session) needs { chdb.Sys } fails { chdb.Error } {
+    let _ = session.connection().query_bytes("CREATE TABLE kept (x UInt64) ENGINE = MergeTree ORDER BY x", .CSV)?
+    let _ = session.connection().query_bytes("INSERT INTO kept VALUES (7), (8)", .CSV)?
+}
+
+test "a session that is kept leaves a database that opens again" {
+    provide { chdb.Sys, std.sys.Host } {
+        let base = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move base)
+
+        let session = Session.temporary_in(base.path())?
+        let problem = went_wrong(session) { s => try fill_kept(s) }
+        let path = Session.keep(move session)
+        assert problem == ""
+        assert is_dir(path)
+
+        let db = chdb.Database.open(path)?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+        assert conn.query_str("SELECT sum(x) FROM kept", .CSV)? == "15\n"
+    }
+}
+
+test "a session that cannot get a directory fails and leaves nothing open" {
+    provide { chdb.Sys, std.sys.Host } {
+        let kind: chdb.ErrorKind = try {
+            let session = Session.temporary_in("/no/such/directory/for/a/session")?
+            Session.close(move session)
+            chdb.ErrorKind.Query
+        } catch { e => e.kind }
+        assert kind == chdb.ErrorKind.Open
+
+        // chDB still starts afterwards.
+        let session = Session.temporary()?
+        defer Session.close(move session)
+        assert session.connection().query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}

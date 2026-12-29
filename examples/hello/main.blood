@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The smallest program that uses the safe API from another package.
+namespace hello
+
+// One row of the second query below. Each field reads the column of its name.
+@derive(chdb.Row)
+struct Planet {
+    name: str
+    moons: u8
+    day_hours: Option<f64>
+}
+
+fn run() needs { chdb.Sys, std.sys.Stdio } fails { chdb.Error, std.Malformed, std.sys.IoError } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    defer chdb.Connection.close(move conn)
+
+    // As text, in a format of your choice.
+    let csv = conn.query_str("SELECT 1 AS one, 'こんにちは' AS greeting", .CSVWithNames)?
+    let out = "chDB ${chdb.version()}\n$csv"
+
+    // As values: typed columns copied into structs, with NULL as `.None`.
+    let planets = conn.query_as<Planet>("
+        SELECT * FROM values('name String, moons UInt8, day_hours Nullable(Float64)',
+                             ('地球', 1, 23.93), ('火星', 2, 24.62), ('金星', 0, NULL))")?
+    for p in planets {
+        let day = if p.day_hours is .Some(h) { "$h hours" } else { "unknown" }
+        out.push("${p.name}: ${p.moons} moons, day of $day\n")
+    }
+
+    // One write, and a reader that stops early (`hello | head -1`) is not an error.
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { chdb.Sys } {
+        let code: u8 = try { run()?; 0 } catch {
+            chdb.Error { message, .. } => { std.sys.Stdio.eprintln("hello: $message"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("hello: chDB's output is not valid UTF-8"); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("hello: cannot write to stdout"); 1 }
+        }
+        // Everything is closed by now, so the engine's threads can be joined.
+        let _ = chdb.shutdown()
+        code
+    }
+}

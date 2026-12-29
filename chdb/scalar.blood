@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Scalar functions written in Blood and called from SQL.
+///
+/// chDB calls a registered function through a C function pointer, once per
+/// block of rows, and passes the arguments and takes the result as Arrow
+/// arrays (the Arrow C Data Interface). In Blood the C entry point is a
+/// function marked `@c_fn`, which each program writes for itself, because
+/// Blood has no way to store a closure for C to call later. This package has
+/// what goes around it: registering the function (this file), reading the
+/// arguments as a `Table` (scalar_arguments.blood), and handing the result
+/// over (scalar_result.blood). The package `chdb.udf` puts those together
+/// into one call; see its documentation for a whole example.
+///
+/// The addresses chDB passes to the entry point arrive as the handle types
+/// below. Their one field is private, so Blood code outside this package
+/// cannot make one from a number: a handle that reaches `read_arguments` or
+/// `write_result` is one that chDB passed to an entry point. That is what
+/// lets those functions be safe to call although they read and write C
+/// memory. (A program that declares C functions of its own can hand itself
+/// any value; such a declaration is where it takes over the responsibility.)
+namespace chdb
+
+// ---------------------------------------------------------------------------
+// What chDB passes to an entry point
+// ---------------------------------------------------------------------------
+
+/// Describes the arguments of one call: their Arrow types.
+@repr(transparent) @derive(Copy)
+pub struct ArgumentSchema { priv raw: u64 }
+
+/// The arguments of one call: one Arrow array per argument, each with a
+/// value for every row of the block.
+@repr(transparent) @derive(Copy)
+pub struct Arguments { priv raw: u64 }
+
+/// Where the Arrow type of the result is to be written.
+@repr(transparent) @derive(Copy)
+pub struct ResultSchema { priv raw: u64 }
+
+/// Where the result is to be written.
+@repr(transparent) @derive(Copy)
+pub struct ResultArray { priv raw: u64 }
+
+/// Where a message goes when the call fails.
+@repr(transparent) @derive(Copy)
+pub struct ErrorBuffer { priv raw: u64 }
+
+/// How many bytes the error buffer holds. A type of its own, and not a plain
+/// number, so that the size `write_error` trusts is the one chDB passed.
+@repr(transparent) @derive(Copy)
+pub struct ErrorSize { priv raw: u64 }
+
+/// A result schema that chDB has finished with, as its release callback
+/// receives it.
+@repr(transparent) @derive(Copy)
+pub struct ReleasedSchema { priv raw: u64 }
+
+/// A result array that chDB has finished with, as its release callback
+/// receives it.
+@repr(transparent) @derive(Copy)
+pub struct ReleasedArray { priv raw: u64 }
+
+// Sizes of struct ArrowSchema and struct ArrowArray on a 64-bit target.
+priv const SCHEMA_BYTES: u64 = 72
+priv const ARRAY_BYTES: u64 = 80
+// ARROW_FLAG_NULLABLE in arrow/c/abi.h.
+priv const FLAG_NULLABLE: i64 = 2
+
+// ---------------------------------------------------------------------------
+// Registration
+// ---------------------------------------------------------------------------
+
+/// The declaration of a scalar function: the ClickHouse types of its
+/// arguments and of its result, and how chDB should call it.
+///
+/// ```blood
+/// conn.create_scalar_function("with_tax",
+///     chdb.ScalarFunction.new(["Float64"], "Float64"),
+///     Entry.with_tax())?
+/// ```
+pub struct ScalarFunction {
+    priv argument_types: Vec<str>
+    priv return_type: str
+    priv volatile: bool
+    priv receives_nulls: bool
+    priv binary_strings: bool
+    priv user_data: u64
+}
+
+/// A function with arguments of the ClickHouse types `argument_types`, in
+/// order, that returns `return_type`. chDB accepts an argument of the declared
+/// type or of one that converts to it without loss (Int32 for Int64, but not
+/// UInt64 for Int64), and converts the result to `return_type` as CAST does,
+/// except that a value which does not fit is an error.
+///
+/// Write the types without `LowCardinality`. chDB hands a LowCardinality
+/// value over as the plain value, and with chDB 26.12.0 a declared
+/// `Array(LowCardinality(String))` matches no argument at all, not even a
+/// column of exactly that type; `Array(String)` takes both.
+pub fn ScalarFunction.new(argument_types: [str], return_type: str) -> ScalarFunction {
+    let types: Vec<str> = Vec.with_capacity(argument_types.len())
+    for t in argument_types {
+        types.push(t.clone())
+    }
+    ScalarFunction { argument_types: types, return_type: return_type.clone(), volatile: false, receives_nulls: false, binary_strings: false, user_data: 0 }
+}
+
+/// With `true`, says that the function can return different results for the
+/// same arguments, like `rand()`. chDB then calls it for every row instead of
+/// computing a call with constant arguments once.
+pub fn ScalarFunction.with_volatile(move f: ScalarFunction, volatile: bool) -> ScalarFunction {
+    ScalarFunction { volatile, ..f }
+}
+
+/// With `true`, NULL arguments reach the function, to be read as `Option`.
+/// By default a row with a NULL argument never reaches it: its result is
+/// NULL, and the return type becomes Nullable when an argument can be NULL.
+pub fn ScalarFunction.with_null_arguments(move f: ScalarFunction, receives_nulls: bool) -> ScalarFunction {
+    ScalarFunction { receives_nulls, ..f }
+}
+
+/// With `true`, String arguments arrive as bytes that need not be UTF-8, to
+/// be read as `std.bytes.Bytes`. By default a String that is not valid UTF-8
+/// fails the query before the function is called.
+pub fn ScalarFunction.with_binary_strings(move f: ScalarFunction, binary_strings: bool) -> ScalarFunction {
+    ScalarFunction { binary_strings, ..f }
+}
+
+/// A number that chDB passes to the entry point on every call, as its first
+/// argument. One entry point can serve several registered functions and tell
+/// them apart by it.
+pub fn ScalarFunction.with_user_data(move f: ScalarFunction, user_data: u64) -> ScalarFunction {
+    ScalarFunction { user_data, ..f }
+}
+
+// The values of chdb_scalar_function_flag in chdb.h.
+priv const SCALAR_VOLATILE: u32 = 1
+priv const SCALAR_SPECIAL_NULL_HANDLING: u32 = 2
+priv const SCALAR_BINARY_STRINGS: u32 = 4
+
+/// Registers `function` under `name`, with `entry` as the C function chDB
+/// calls. From then on SQL can call it by that name, on every connection of
+/// the process, also ones opened later, until `drop_scalar_function`.
+///
+/// `entry` is the address of a `@c_fn` in the caller's package, obtained
+/// through `@c_symbol`. chDB may call it on any of its threads, on several at
+/// once, and it must not call back into chDB.
+///
+/// The name is case-sensitive and must not belong to a built-in function or
+/// to another registered one.
+pub fn Connection.create_scalar_function(
+    conn: Connection,
+    name: str,
+    function: ScalarFunction,
+    entry: std.ffi.CFn<fn(u64, ArgumentSchema, Arguments, ResultSchema, ResultArray, ErrorBuffer, ErrorSize) -> i32>,
+) needs { Sys } fails { Error } {
+    if entry.is_null() {
+        fail Error { kind: .Argument, code: 0, message: "the entry point of scalar function `$name` is null" }
+    }
+    let flags: u32 = 0
+    if function.volatile {
+        flags = flags | SCALAR_VOLATILE
+    }
+    if function.receives_nulls {
+        flags = flags | SCALAR_SPECIAL_NULL_HANDLING
+    }
+    if function.binary_strings {
+        flags = flags | SCALAR_BINARY_STRINGS
+    }
+    // chDB reads the options and the strings they point to only during the
+    // call, so the arena and the malloc block can go when it returns.
+    let returned = provide { std.mem.Arena } {
+        let types = c_argv(function.argument_types, "an argument type")?
+        defer free_argv(types)
+        let options = RawScalarOptions {
+            struct_size: std.mem.size_of<RawScalarOptions>(),
+            argument_types: types,
+            argument_count: function.argument_types.len(),
+            return_type: c_text(function.return_type, "the return type")?.as_ptr(),
+            flags,
+            callback: entry,
+            user_data: function.user_data,
+            // Nothing to free: `user_data` is a number, not memory.
+            destroy: std.ffi.CFn.null(),
+        }
+        Sys.create_scalar_function(ConnHandle { raw: conn.raw }, c_text(name, "the function name")?, options)
+    }
+    finished(returned)?
+}
+
+/// Removes a function registered with `create_scalar_function`. A query that
+/// is using it finishes with it. A name that is not registered is an error.
+pub fn Connection.drop_scalar_function(conn: Connection, name: str) needs { Sys } fails { Error } {
+    let returned = provide { std.mem.Arena } {
+        Sys.drop_scalar_function(ConnHandle { raw: conn.raw }, c_text(name, "the function name")?)
+    }
+    finished(returned)?
+}
+
+// ---------------------------------------------------------------------------
+// The two Arrow structs, as copies
+// ---------------------------------------------------------------------------
+
+// chDB passes addresses of `struct ArrowSchema` and `struct ArrowArray`.
+// Blood code never follows such an address: a struct is copied out with
+// memcpy, looked at as a value, and copied back when it has to change.
+priv fn load_schema_at(at: u64) -> RawArrowSchema needs { Sys } {
+    let raw = RawArrowSchema { format: 0, name: 0, metadata: 0, flags: 0, n_children: 0, children: 0, dictionary: 0, release: 0, private_data: 0 }
+    let _ = Sys.load_schema(mut raw, Address { raw: at }, std.ffi.CSize.from_u64(SCHEMA_BYTES))
+    raw
+}
+
+priv fn load_array_at(at: u64) -> RawArrowArray needs { Sys } {
+    let raw = RawArrowArray { length: 0, null_count: 0, offset: 0, n_buffers: 0, n_children: 0, buffers: 0, children: 0, dictionary: 0, release: 0, private_data: 0 }
+    let _ = Sys.load_array(mut raw, Address { raw: at }, std.ffi.CSize.from_u64(ARRAY_BYTES))
+    raw
+}

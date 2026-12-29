@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Making a result out of a number, which would let any address be freed.
+//
+// expect: privacy_violation
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let fake = chdb.QueryResult { raw: 4096 }
+    chdb.QueryResult.close(move fake)
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

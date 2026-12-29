@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// A ClickHouse scalar function written in Blood: the fiscal quarter of a
+// date, for a fiscal year that starts in April. SQL can say this, but not as
+// plainly, which is the usual reason to write such a function.
+namespace udf_example
+
+// 1. The function itself. chDB hands it the arguments of a whole block of
+//    rows at once, as columns; it returns one value per row.
+fn fiscal_quarter(args: chdb.Table) -> chdb.ColumnValues fails { chdb.Error } {
+    let out: Vec<str> = Vec.with_capacity(args.row_count())
+    for row in 0..args.row_count() {
+        let day = args.get<std.time.Date>(0, row)?
+        let month = day.month.to_i32()
+        // January to March belong to the fiscal year that began the April before.
+        let year = if month >= 4 { day.year } else { day.year - 1 }
+        let quarter = (month + 8) % 12 / 3 + 1
+        out.push("FY$year Q$quarter")
+    }
+    chdb.ColumnValues.of(out)
+}
+
+// 2. The entry point: the C function chDB calls. It only passes on what it
+//    is given. Blood has no way to make this for you, because a function
+//    that C calls has to exist under a C name when the program is linked.
+@c_fn("udf_example_fiscal_quarter")
+pub fn fiscal_quarter_entry(user_data: u64, schema: chdb.ArgumentSchema, arguments: chdb.Arguments, result_schema: chdb.ResultSchema, result: chdb.ResultArray, error: chdb.ErrorBuffer, error_size: chdb.ErrorSize) -> i32 needs { chdb.Sys, chdb.udf.Callbacks } {
+    chdb.udf.run(chdb.udf.Call { schema, arguments, result_schema, result, error, error_size }) { args => try fiscal_quarter(args) }
+}
+
+// 3. The entry point's address, as a value Blood code can pass to chDB.
+pub extern service Entry {
+    @c_symbol("udf_example_fiscal_quarter")
+    fn fiscal_quarter() -> std.ffi.CFn<fn(u64, chdb.ArgumentSchema, chdb.Arguments, chdb.ResultSchema, chdb.ResultArray, chdb.ErrorBuffer, chdb.ErrorSize) -> i32>;
+}
+
+fn run() needs { chdb.Sys, Entry, std.sys.Stdio } fails { chdb.Error, std.Malformed, std.sys.IoError } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    defer chdb.Connection.close(move conn)
+
+    // 4. Registration: the SQL name, the ClickHouse types, the entry point.
+    conn.create_scalar_function("fiscal_quarter", chdb.ScalarFunction.new(["Date"], "String"), Entry.fiscal_quarter())?
+
+    let report = conn.query_str("
+        SELECT fiscal_quarter(day) AS quarter, count() AS days, min(day) AS first, max(day) AS last
+        FROM (SELECT toDate('2026-01-01') + number AS day FROM numbers(365))
+        GROUP BY quarter ORDER BY first", .PrettyCompact)?
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(report)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let code: u8 = try { run()?; 0 } catch {
+            chdb.Error { message, .. } => { std.sys.Stdio.eprintln("udf: $message"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("udf: chDB's output is not valid UTF-8"); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("udf: cannot write to stdout"); 1 }
+        }
+        let _ = chdb.shutdown()
+        code
+    }
+}

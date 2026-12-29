@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests for backup, restore and statement classification.
+
+// The error code of a backup or restore call; 0 if it succeeds.
+priv fn backup_code(conn: Connection, database: str, path: str) -> i32 needs { Sys } {
+    try { conn.backup_database(database, path)?; 0 } catch { e => e.code }
+}
+
+priv fn restore_code(conn: Connection, database: str, path: str) -> i32 needs { Sys } {
+    try { conn.restore_database(database, path)?; 0 } catch { e => e.code }
+}
+
+test "the analysis struct has the size chdb.h gives it" {
+    assert std.mem.size_of<RawQueryAnalysis>() == 16
+}
+
+test "a database is backed up, dropped and restored" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let backups = dir.path()
+
+        let db = Database.open_with(OpenOptions.memory().with_backup_dir(backups))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let _ = conn.query_bytes("CREATE DATABASE shop", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE shop.orders (id UInt64, item String) ENGINE = MergeTree ORDER BY id", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO shop.orders SELECT number, concat('品物', toString(number)) FROM numbers(1000)", .CSV)?
+        let fingerprint = "SELECT count(), sum(cityHash64(id, item)) FROM shop.orders"
+        let before = conn.query_str(fingerprint, .CSV)?
+
+        let archive = dir.join("shop.zip")?
+        conn.backup_database("shop", archive)?
+        // An archive is never overwritten: 598 is BACKUP_ALREADY_EXISTS.
+        assert backup_code(conn, "shop", archive) == 598
+
+        // Restoring over tables that hold data is refused (608), and leaves them alone.
+        assert restore_code(conn, "shop", archive) == 608
+        assert conn.query_str(fingerprint, .CSV)? == before
+
+        let _ = conn.query_bytes("DROP DATABASE shop", .CSV)?
+        conn.restore_database("shop", archive)?
+        assert conn.query_str(fingerprint, .CSV)? == before
+        // Restoring does not change which database the session is in.
+        assert conn.query_str("SELECT currentDatabase()", .TSV)? == "default\n"
+    }
+}
+
+test "an incremental backup restores to the later state" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Database.open_with(OpenOptions.memory().with_backup_dir(dir.path()))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let _ = conn.query_bytes("CREATE DATABASE logs", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE logs.lines (n UInt64) ENGINE = MergeTree ORDER BY n", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO logs.lines SELECT number FROM numbers(1000)", .CSV)?
+        let full = dir.join("full.zip")?
+        conn.backup_database("logs", full)?
+
+        let _ = conn.query_bytes("INSERT INTO logs.lines SELECT number FROM numbers(1000, 500)", .CSV)?
+        let increment = dir.join("increment.zip")?
+        conn.backup_database_incremental("logs", increment, full)?
+
+        let _ = conn.query_bytes("DROP DATABASE logs", .CSV)?
+        conn.restore_database("logs", increment)?
+        assert conn.query_str("SELECT count(), max(n) FROM logs.lines", .CSV)? == "1500,1499\n"
+    }
+}
+
+test "names and paths with quotes in them are arguments, not SQL" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Database.open_with(OpenOptions.memory().with_backup_dir(dir.path()))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // A database whose name has a backtick, a quote and a space in it.
+        let _ = conn.query_bytes("CREATE DATABASE `my-db ``x'`", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE `my-db ``x'`.t (x UInt8) ENGINE = MergeTree ORDER BY x", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO `my-db ``x'`.t VALUES (7)", .CSV)?
+        let archive = dir.join("it's an 'odd' 名前.zip")?
+        conn.backup_database("my-db `x'", archive)?
+        let _ = conn.query_bytes("DROP DATABASE `my-db ``x'`", .CSV)?
+        conn.restore_database("my-db `x'", archive)?
+        assert conn.query_str("SELECT x FROM `my-db ``x'`.t", .CSV)? == "7\n"
+    }
+}
+
+test "backups need a directory the engine was started with" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let elsewhere = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move elsewhere)
+        // Something for the directory to hold, so that a failed backup does
+        // not take the directory with it (see the next test).
+        std.sys.Fs.write_atomic(dir.join("placeholder")?, "x")?
+
+        {
+            // No backup directory at all: 318 is INVALID_CONFIG_PARAMETER.
+            let db = Database.open_memory()?
+            defer Database.close(move db)
+            let conn = db.connect()?
+            defer Connection.close(move conn)
+            let _ = conn.query_bytes("CREATE DATABASE d", .CSV)?
+            assert backup_code(conn, "d", dir.join("d.zip")?) == 318
+        }
+
+        let db = Database.open_with(OpenOptions.memory().with_backup_dir(dir.path()))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE DATABASE d", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE d.t (x UInt8) ENGINE = MergeTree ORDER BY x", .CSV)?
+
+        // Outside the directory: 36 is BAD_ARGUMENTS.
+        assert backup_code(conn, "d", elsewhere.join("d.zip")?) == 36
+        // 81 is UNKNOWN_DATABASE.
+        assert backup_code(conn, "no_such_database", dir.join("x.zip")?) == 81
+
+        // chDB checks these three itself and reports them without a
+        // ClickHouse code, so the code is its catch-all 1002.
+        let relative: Error = try { conn.backup_database("d", "relative.zip")?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert relative.code == 1002 && std.text.contains(relative.message, "must be absolute")
+        let in_missing_dir = dir.join("missing/d.zip")?
+        let no_dir: Error = try { conn.backup_database("d", in_missing_dir)?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert no_dir.code == 1002 && std.text.contains(no_dir.message, "does not exist")
+        let never_made = dir.join("never-made.zip")?
+        let no_file: Error = try { conn.restore_database("d", never_made)?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert no_file.code == 1002 && std.text.contains(no_file.message, "does not exist")
+
+        // A real backup still works after all the refusals.
+        assert backup_code(conn, "d", dir.join("d.zip")?) == 0
+        // 605 is BACKUP_ENTRY_NOT_FOUND: the archive holds `d`, not `other`.
+        assert restore_code(conn, "other", dir.join("d.zip")?) == 605
+    }
+}
+
+// Two things chDB 26.12.0 does that `backup_database` warns about. If a later
+// chDB changes either, these fail, and the warnings can go.
+test "a failed backup takes an otherwise empty directory with it" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let backups = dir.join("backups")?
+        std.sys.Fs.make_dir_all(backups)?
+
+        let db = Database.open_with(OpenOptions.memory().with_backup_dir(backups))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert backup_code(conn, "no_such_database", "$backups/x.zip") == 81
+        // The directory existed before the call and is gone after it.
+        assert !std.sys.Fs.exists(backups)?
+        let _ = conn.query_bytes("CREATE DATABASE d", .CSV)?
+        let after: Error = try { conn.backup_database("d", "$backups/d.zip")?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert std.text.contains(after.message, "does not exist")
+
+        // With anything else in it, the directory stays.
+        std.sys.Fs.make_dir_all(backups)?
+        std.sys.Fs.write_atomic("$backups/placeholder", "x")?
+        assert backup_code(conn, "no_such_database", "$backups/x.zip") == 81
+        assert std.sys.Fs.exists(backups)?
+        assert backup_code(conn, "d", "$backups/d.zip") == 0
+    }
+}
+
+test "a path without an archive extension makes a directory that restore_database refuses" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Database.open_with(OpenOptions.memory().with_backup_dir(dir.path()))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE DATABASE d", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE d.t (x UInt8) ENGINE = MergeTree ORDER BY x", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO d.t VALUES (1), (2)", .CSV)?
+
+        let plain = dir.join("no-extension")?
+        conn.backup_database("d", plain)?
+        assert std.sys.Fs.stat(plain)?.kind == std.sys.FileKind.Dir
+        let _ = conn.query_bytes("DROP DATABASE d", .CSV)?
+
+        let refused: Error = try { conn.restore_database("d", plain)?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert refused.code == 1002 && std.text.contains(refused.message, "does not exist")
+        // The backup itself is sound: the RESTORE statement reads it.
+        let restored = conn.query_with_params("RESTORE DATABASE d FROM File({path:String})", .CSV, [Param.of("path", plain)])?
+        QueryResult.close(move restored)
+        assert conn.query_str("SELECT count() FROM d.t", .CSV)? == "2\n"
+    }
+}
+
+test "a persistent database is backed up to archives of several kinds" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("data")?
+        let backups = dir.join("backups")?
+        std.sys.Fs.make_dir_all(backups)?
+
+        let db = Database.open_with(OpenOptions.at(data).with_backup_dir(backups))?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE DATABASE kept", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE kept.t (x UInt32) ENGINE = MergeTree ORDER BY x", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO kept.t SELECT number FROM numbers(300)", .CSV)?
+
+        let names: Vec<str> = ["kept.zip", "kept.tar", "kept.tar.gz", "kept.tzst"]
+        for name in names {
+            conn.backup_database("kept", "$backups/$name")?
+            assert std.sys.Fs.stat("$backups/$name")?.kind == std.sys.FileKind.File
+        }
+        for name in names {
+            let _ = conn.query_bytes("DROP DATABASE kept", .CSV)?
+            conn.restore_database("kept", "$backups/$name")?
+            assert conn.query_str("SELECT count(), sum(x) FROM kept.t", .CSV)? == "300,44850\n"
+        }
+    }
+}
+
+test "statements are classified without being run" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE DATABASE shop", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE shop.orders (id UInt64) ENGINE = MergeTree ORDER BY id", .CSV)?
+
+        let cases: Vec<(str, QueryClass)> = [
+            ("SELECT 1", .ReadOnly),
+            ("EXPLAIN SELECT 1", .ReadOnly),
+            ("SHOW TABLES", .ReadOnly),
+            ("INSERT INTO shop.orders VALUES (1)", .Mutating),
+            ("CREATE TABLE x (a UInt8) ENGINE = Memory", .Mutating),
+            ("OPTIMIZE TABLE shop.orders", .Mutating),
+            ("DROP DATABASE shop", .Mutating),
+            ("CREATE FUNCTION plus_one AS x -> x + 1", .MutatingGlobal),
+            ("CREATE USER someone IDENTIFIED BY 'secret'", .MutatingGlobal),
+            ("SET max_threads = 1", .Control),
+            ("USE shop", .Control),
+            ("SYSTEM FLUSH LOGS", .Control),
+            ("SELECT 1 INTO OUTFILE '/tmp/x'", .Control),
+            ("INSERT INTO FUNCTION file('/tmp/x.csv') SELECT 1", .Control),
+            ("SELEC 1", .Unknown),
+            ("", .Unknown),
+        ]
+        for case in cases {
+            assert conn.classify_query(case.0)?.class == case.1
+        }
+
+        // Nothing above ran: the table is empty, the database still there,
+        // and the session still in `default`.
+        assert conn.query_str("SELECT count() FROM shop.orders", .CSV)? == "0\n"
+        assert conn.query_str("SELECT currentDatabase()", .TSV)? == "default\n"
+    }
+}
+
+test "an analysis counts statements and notes secrets and where writes land" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE DATABASE shop", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE shop.orders (id UInt64) ENGINE = MergeTree ORDER BY id", .CSV)?
+
+        let one = conn.classify_query("SELECT 1")?
+        assert one == QueryAnalysis { class: .ReadOnly, statement_count: 1, has_secrets: false, writes_only_target_database: false, changes_database_lifecycle: false }
+        assert conn.classify_query("SELECT 1; SELECT 2")?.statement_count == 2
+        assert conn.classify_query("not sql at all")?.statement_count == 0
+
+        // A batch takes the most restricted class among its statements.
+        let batch = conn.classify_query_for("SELECT 1; INSERT INTO shop.orders VALUES (1); SET max_threads = 2", "shop")?
+        assert batch.class == QueryClass.Control && batch.statement_count == 3
+
+        assert conn.classify_query("SELECT * FROM s3('https://bucket/file.parquet', 'KEY', 'SECRET')")?.has_secrets
+        assert conn.classify_query("CREATE USER someone IDENTIFIED BY 'secret'")?.has_secrets
+        assert !conn.classify_query("SELECT 'not a secret'")?.has_secrets
+
+        let insert = "INSERT INTO shop.orders VALUES (1)"
+        assert conn.classify_query_for(insert, "shop")?.writes_only_target_database
+        assert !conn.classify_query_for(insert, "another")?.writes_only_target_database
+        // Without a target the question is not asked.
+        assert !conn.classify_query(insert)?.writes_only_target_database
+        // An unqualified name is resolved through the current database.
+        assert conn.classify_query_for("CREATE TABLE t (a UInt8) ENGINE = Memory", "default")?.writes_only_target_database
+        // A statement that writes nothing lands nowhere else, trivially.
+        assert conn.classify_query_for("SELECT 1", "shop")?.writes_only_target_database
+
+        assert conn.classify_query("CREATE DATABASE fresh")?.changes_database_lifecycle
+        assert conn.classify_query("DROP DATABASE shop")?.changes_database_lifecycle
+        assert !conn.classify_query(insert)?.changes_database_lifecycle
+        // SQL with a NUL byte in it is taken as it is.
+        assert conn.classify_query("SELECT 'a\x00b'")?.class == QueryClass.ReadOnly
+    }
+}

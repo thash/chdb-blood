@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// `chdb.arrow`: query results as Apache Arrow record batches, and record
+/// batches as input for an INSERT.
+///
+/// A package of its own so that `chdb` itself does not pull in the `arrow`
+/// package for programs that have no use for it.
+Package {
+    name: "chdb.arrow"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "chdb", allow_ffi: true },
+        Dep { name: "arrow", source: .Blood },
+    ]
+}

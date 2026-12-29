@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests of chDB used from several tasks at once, on the threads of
+// `std.tasks.PoolTasks`, and of interrupt.blood.
+//
+// A `Connection` is linear, so one task holds it at a time. What crosses
+// between tasks is a whole connection (through a channel), a result (as what
+// a task returns), or an `Interrupter`.
+
+// Puts `conn` on `inbox` for another task to take. A channel that will not
+// take it gives it back, and it is closed here.
+priv fn queue(inbox: std.sync.Channel<Connection>, move conn: Connection) needs { Sys } {
+    match inbox.send(move conn) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => Connection.close(move item)
+        .Err(.Full { item }) => Connection.close(move item)
+    }
+}
+
+// What one worker did: how many connections it served and the sum of the
+// answers it got.
+@derive(Copy)
+priv struct Served {
+    connections: u64
+    total: u64
+}
+
+// Takes connections off `inbox` until it is closed. On each, counts the
+// multiples of `step` below a million, both ways this package can read a
+// number, and closes it.
+priv fn serve(inbox: std.sync.Channel<Connection>, step: u64) -> Served needs { Sys } fails { Error } {
+    let served = Served { connections: 0, total: 0 }
+    loop {
+        let conn = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => { break } }
+        defer Connection.close(move conn)
+        let as_table = conn.query_table_with_params("SELECT count() AS c FROM numbers(1000000) WHERE number % {step:UInt64} = 0", [Param.of("step", step)])?.get<u64>(0, 0)?
+        let as_text = conn.query_bytes("SELECT count() FROM numbers(1000000) WHERE number % $step = 0", .CSV)?
+        if !std.bytes.eq(as_text.view_of(), "$as_table\n") {
+            fail internal_error("the two readings differ")
+        }
+        served.connections += 1
+        served.total += as_table
+    }
+    served
+}
+
+test "connections handed to worker tasks answer in parallel" {
+    provide { Sys, std.tasks.PoolTasks } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        // Made here, by the task that holds the database, and queued.
+        let inbox: std.sync.Channel<Connection> = std.sync.Channel.new(0)
+        defer std.sync.Channel.close_drain(move inbox) { move left => Connection.close(move left) }
+        for _i in 0..12 {
+            queue(inbox, db.connect()?)
+        }
+        std.sync.Channel.close(inbox)
+
+        scope {
+            let by_two = fork { serve(inbox, 2)? }
+            let by_five = fork { serve(inbox, 5)? }
+            let by_seven = fork { serve(inbox, 7)? }
+            // All joined before any result is looked at, so that a failure
+            // of one leaves none unjoined.
+            let a = std.tasks.Task.join(move by_two)
+            let b = std.tasks.Task.join(move by_five)
+            let c = std.tasks.Task.join(move by_seven)
+            let two = a?
+            let five = b?
+            let seven = c?
+            // Every connection was served by exactly one worker, and each
+            // worker got the right answer every time.
+            assert two.connections + five.connections + seven.connections == 12
+            assert two.total == two.connections * 500000
+            assert five.total == five.connections * 200000
+            assert seven.total == seven.connections * 142858
+        }
+    }
+}
+
+// The next connection from `inbox`. A fork may raise one kind of failure, so
+// an inbox that is closed and empty is reported as the kind the rest uses.
+priv fn take(inbox: std.sync.Channel<Connection>) -> Connection fails { Error } {
+    try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => { fail internal_error("no connection was queued") } }
+}
+
+// Runs a query on a connection of its own, closes the connection, and
+// returns the result, which is still held inside chDB.
+priv fn result_of(inbox: std.sync.Channel<Connection>) -> QueryResult needs { Sys } fails { Error } {
+    let conn = take(inbox)?
+    defer Connection.close(move conn)
+    conn.query("SELECT number, toString(number) FROM numbers(1000)", .CSV)?
+}
+
+priv fn table_of(inbox: std.sync.Channel<Connection>) -> Table needs { Sys } fails { Error } {
+    let conn = take(inbox)?
+    defer Connection.close(move conn)
+    conn.query_table("SELECT number AS n, toString(number) AS s FROM numbers(1000)")?
+}
+
+test "results made by one task are read and released by another" {
+    provide { Sys, std.tasks.PoolTasks } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let inbox: std.sync.Channel<Connection> = std.sync.Channel.new(0)
+        defer std.sync.Channel.close_drain(move inbox) { move left => Connection.close(move left) }
+        for _i in 0..2 {
+            queue(inbox, db.connect()?)
+        }
+        std.sync.Channel.close(inbox)
+
+        scope {
+            let first = fork { result_of(inbox)? }
+            let second = fork { table_of(inbox)? }
+            let a = std.tasks.Task.join(move first)
+            let b = std.tasks.Task.join(move second)
+            // The connection that made it is closed by now; the result is
+            // chDB's memory all the same, and this task releases it.
+            let result = a?
+            defer QueryResult.close(move result)
+            assert result.rows_read() == 1000
+            // 2890 digits, twice, and a comma, two quotes and a newline per row.
+            assert result.len() == 9780
+            let table = b?
+            assert table.row_count() == 1000
+            assert table.get<str>(1, 999)? == "999"
+        }
+    }
+}
+
+test "a query interrupted from another task fails with code 394, and the connection goes on" {
+    provide { Sys, std.tasks.PoolTasks } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let stop = conn.interrupter()
+        defer Interrupter.close(move stop)
+
+        // The watchdog does not wait for a moment that might be too early or
+        // too late: it interrupts again and again until the query is over.
+        // An interrupt that finds nothing running does nothing, so the first
+        // one after the query has started is the one that ends it.
+        let over = std.sync.Atomic.new(false)
+        scope {
+            let watchdog = fork {
+                while !over.load(.SeqCst) {
+                    stop.interrupt()
+                }
+            }
+            // Hours of work, if nothing stops it.
+            let code: i32 = try { let r = conn.query("SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) % 7 = 0", .CSV)?; QueryResult.close(move r); 0 } catch { e => e.code }
+            over.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move watchdog)
+            assert code == 394
+        }
+        let _ = std.sync.Atomic.into_inner(move over)
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+
+        // An interrupt with nothing running leaves no mark on the next query.
+        stop.interrupt()
+        assert conn.query_str("SELECT 2", .CSV)? == "2\n"
+    }
+}
+
+test "an interrupter outlives its connection and then does nothing" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        let stop = conn.interrupter()
+        let again = stop.share()
+        Connection.close(move conn)
+        // The handle these were made for is freed. They find their cell
+        // empty and do not touch chDB.
+        stop.interrupt()
+        again.interrupt()
+        Interrupter.close(move stop)
+        again.interrupt()
+        Interrupter.close(move again)
+
+        // An interrupter of one connection does not reach another.
+        let first = db.connect()?
+        defer Connection.close(move first)
+        let second = db.connect()?
+        defer Connection.close(move second)
+        let stop_first = first.interrupter()
+        defer Interrupter.close(move stop_first)
+        let stream = second.query_stream("SELECT number FROM numbers(1000000)", .CSV)?
+        defer QueryStream.close(move stream)
+        let chunk = std.bytes.Bytes.new()
+        assert stream.next_into(mut chunk)?
+        stop_first.interrupt()
+        assert stream.next_into(mut chunk)?
+    }
+}
+
+test "an interrupt ends the stream and the insert that are open on the connection" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE TABLE t (x UInt64) ENGINE = Memory", .CSV)?
+
+        let stream = conn.query_stream("SELECT number FROM numbers(100000000)", .CSV)?
+        defer QueryStream.close(move stream)
+        let chunk = std.bytes.Bytes.new()
+        assert stream.next_into(mut chunk)?
+        conn.interrupt()
+        let code: i32 = try { let _ = stream.next_into(mut chunk)?; 0 } catch { e => e.code }
+        assert code == 394
+        // The stream is over, as after any failure.
+        assert !stream.next_into(mut chunk)?
+
+        let ins = conn.insert_stream("INSERT INTO t", .CSV)?
+        defer InsertStream.close(move ins)
+        ins.append("1\n2\n")?
+        ins.flush()?
+        conn.interrupt()
+        let finished: i32 = try { let _ = ins.finish()?; 0 } catch { e => e.code }
+        assert finished == 394
+        assert conn.query_str("SELECT count() FROM t", .CSV)? == "0\n"
+    }
+}
+
+// Counts on the next connection from `inbox`, which takes longer the larger
+// `rows` is, then interrupts through `stop` and closes the connection.
+priv fn interrupt_after_work(inbox: std.sync.Channel<Connection>, rows: u64, stop: Interrupter) needs { Sys } fails { Error } {
+    let conn = take(inbox)?
+    defer Connection.close(move conn)
+    let _ = conn.query_table_with_params("SELECT count() AS c FROM numbers({rows:UInt64}) WHERE sipHash64(number) % 3 = 0", [Param.of("rows", rows)])?
+    stop.interrupt()
+}
+
+priv fn undisturbed_count(db: Database, sql: str) -> u64 needs { Sys } fails { Error } {
+    let conn = db.connect()?
+    defer Connection.close(move conn)
+    conn.query_table(sql)?.get<u64>(0, 0)?
+}
+
+// One round of the race below. A second task counts `helper_rows` numbers on
+// a connection of its own and then interrupts the first, which is running
+// `sql`. Returns 0 if `sql` gave `expected`, -1 if it gave something else,
+// and otherwise the code it failed with.
+priv fn race(db: Database, sql: str, expected: u64, helper_rows: u64) -> i32 needs { Sys, std.tasks.Tasks } fails { Error } {
+    let helpers: std.sync.Channel<Connection> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move helpers) { move left => Connection.close(move left) }
+    queue(helpers, db.connect()?)
+    let conn = db.connect()?
+    let stop = conn.interrupter()
+    defer Interrupter.close(move stop)
+    scope {
+        let watchdog = fork { interrupt_after_work(helpers, helper_rows, stop)? }
+        let outcome: i32 = try {
+            let n = conn.query_table(sql)?.get<u64>(0, 0)?
+            if n == expected { 0 } else { -1 }
+        } catch { e => e.code }
+        // Closed before the second task is known to be done: its interrupt
+        // may come after this.
+        Connection.close(move conn)
+        match std.tasks.Task.join(move watchdog) {
+            .Ok(_) => outcome
+            .Err(e) => { fail e }
+        }
+    }
+}
+
+test "interrupts that race with the end of a query and with closing do no harm" {
+    provide { Sys, std.tasks.PoolTasks } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+
+        // What the query answers when nothing disturbs it.
+        let sql = "SELECT count() AS c FROM numbers(3000000) WHERE sipHash64(number) % 3 = 0"
+        let expected = undisturbed_count(db, sql)?
+
+        // The second task's work grows from nothing to twice that of the
+        // query, so its interrupt arrives before the query has started,
+        // while it runs, just as it ends, and after it, when the connection
+        // may already be closed. Whatever the order, the query either gives
+        // the whole answer or fails with 394: never a part of the answer,
+        // and nothing else goes wrong.
+        let finished = 0u64
+        let cancelled = 0u64
+        for round in 0..60 {
+            let outcome = race(db, sql, expected, round * 100000)?
+            assert outcome == 0 || outcome == 394
+            if outcome == 0 {
+                finished += 1
+            } else {
+                cancelled += 1
+            }
+        }
+        // Both outcomes have to turn up, or the test has raced nothing.
+        assert finished > 0
+        assert cancelled > 0
+    }
+}

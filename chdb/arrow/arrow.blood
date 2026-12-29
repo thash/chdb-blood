@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Query results as Apache Arrow record batches, and record batches as the
+/// input of an INSERT, using Blood's `arrow` package for the Arrow side.
+///
+/// ```blood
+/// let result = chdb.arrow.query(conn, "SELECT id, name FROM users")?
+/// for batch in result.batches {
+///     // batch is an arrow.RecordBatch
+/// }
+/// ```
+///
+/// The data crosses between chDB and Blood in the Arrow IPC stream format,
+/// the same bytes that `conn.query(sql, .ArrowStream)` gives, which this
+/// package decodes into arrays that Blood owns. chDB's C API can also hand
+/// out pointers to its own Arrow buffers without copying; Blood has no safe
+/// way to hold such pointers, so that route is not used here.
+///
+/// What can be read is what the `arrow` package supports. It has no Map, no
+/// 256-bit Decimal and no Interval, so a result with such a column fails with
+/// `arrow.Error.UnsupportedType`; cast the column in SQL, or read the result
+/// with `conn.query_table`, which knows every ClickHouse type.
+namespace chdb.arrow
+
+/// A query result as Arrow: a schema, and the record batches in order.
+pub struct Batches {
+    schema: arrow.Schema
+    batches: Vec<arrow.RecordBatch>
+}
+
+/// Number of rows in all batches together.
+pub fn Batches.row_count(b: Batches) -> u64 {
+    let total = 0u64
+    for batch in b.batches {
+        total += batch.num_rows()
+    }
+    total
+}
+
+// The `arrow` package caps how much one decode may allocate, as a guard
+// against hostile input: 256 MiB of data and 64 MiB of metadata by default.
+// These bytes come from the chDB engine in this very process, and how large
+// a result may be is for the query to decide, so the caps are set out of the
+// way. (A quarter of the u64 range, so that sums of sizes cannot overflow.)
+priv const NO_LIMIT: u64 = 4611686018427387904
+
+priv fn decode(bytes: [u8]) -> Batches fails { arrow.Error } {
+    let options = arrow.IpcReadOptions { max_message_bytes: NO_LIMIT, max_decompressed_bytes: NO_LIMIT }
+    let decoded = arrow.read_stream_with(bytes, options)?
+    Batches { schema: decoded.0, batches: decoded.1 }
+}
+
+/// Runs `sql` and returns the whole result as Arrow record batches. A result
+/// without rows has a schema and no batches.
+pub fn query(conn: chdb.Connection, sql: str) -> Batches needs { chdb.Sys } fails { chdb.Error, arrow.Error } {
+    let bytes = conn.query_bytes(sql, .ArrowStream)?
+    decode(bytes.view_of())?
+}
+
+/// `query` with named parameters; see `chdb.Connection.query_with_params`.
+pub fn query_with_params(conn: chdb.Connection, sql: str, params: [chdb.Param]) -> Batches needs { chdb.Sys } fails { chdb.Error, arrow.Error } {
+    let result = conn.query_with_params(sql, .ArrowStream, params)?
+    defer chdb.QueryResult.close(move result)
+    let bytes = result.to_bytes()
+    decode(bytes.view_of())?
+}
+
+/// A query whose result arrives a part at a time, each part as record
+/// batches, so that a large result never has to be in memory at once. Close
+/// it with `chdb.arrow.BatchStream.close(move stream)`.
+///
+/// ```blood
+/// let stream = chdb.arrow.query_stream(conn, "SELECT * FROM big")?
+/// defer chdb.arrow.BatchStream.close(move stream)
+/// while stream.next()? is .Some(part) {
+///     // part.batches
+/// }
+/// ```
+pub linear struct BatchStream {
+    priv stream: chdb.QueryStream
+    // Reused for every part, so that memory use stays at about one part.
+    priv chunk: std.bytes.Bytes
+}
+
+/// Starts `sql` as a streaming query that yields record batches. As with
+/// `chdb.Connection.query_stream`, only statements that return rows can be
+/// streamed, and a result without rows yields nothing, not even a schema.
+pub fn query_stream(conn: chdb.Connection, sql: str) -> BatchStream needs { chdb.Sys } fails { chdb.Error } {
+    BatchStream { stream: conn.query_stream(sql, .ArrowStream)?, chunk: std.bytes.Bytes.new() }
+}
+
+/// `query_stream` with named parameters.
+pub fn query_stream_with_params(conn: chdb.Connection, sql: str, params: [chdb.Param]) -> BatchStream needs { chdb.Sys } fails { chdb.Error } {
+    BatchStream { stream: conn.query_stream_with_params(sql, .ArrowStream, params)?, chunk: std.bytes.Bytes.new() }
+}
+
+/// The next part of the result, or `.None` at the end. chDB writes each part
+/// as a complete Arrow stream of its own, so every part carries the schema.
+pub fn BatchStream.next(mut s: BatchStream) -> Option<Batches> needs { chdb.Sys } fails { chdb.Error, arrow.Error } {
+    if !s.stream.next_into(mut s.chunk)? {
+        return .None
+    }
+    .Some(decode(s.chunk.view_of())?)
+}
+
+/// Closes the stream, cancelling the query if it was not read to the end.
+pub fn BatchStream.close(move s: BatchStream) needs { chdb.Sys } {
+    let BatchStream { stream, chunk: _ } = move s
+    chdb.QueryStream.close(move stream)
+}
+
+/// Sends `batches` as the rows of the INSERT statement `sql`, such as
+/// `"INSERT INTO events"` or `"INSERT INTO events (id, name)"`, and reports
+/// what was written. Columns are matched to the table's by name.
+pub fn insert(conn: chdb.Connection, sql: str, schema: arrow.Schema, batches: [arrow.RecordBatch]) -> chdb.WriteStats needs { chdb.Sys } fails { chdb.Error, arrow.Error } {
+    // Encoded before the insert is opened: an encoding failure then costs
+    // nothing on the chDB side.
+    let bytes = arrow.write_stream(schema, batches)?
+    let ins = conn.insert_stream(sql, .ArrowStream)?
+    defer chdb.InsertStream.close(move ins)
+    ins.append(bytes.view_of())?
+    ins.finish()?
+}
+
+/// Makes `batches` readable as the temporary table `name` by the statements
+/// of this connection, until `DROP TABLE name` or the connection closes.
+///
+/// The table's columns and their types follow from `schema`, as chDB reads
+/// an Arrow schema. The rows are copied into chDB: this is a table of its
+/// own afterwards, not a view of the batches.
+///
+/// chDB can also scan Arrow memory in place, without a copy. Blood cannot
+/// lend it memory for as long as that takes, so the copy is the honest way
+/// to offer the same thing here; `chdb.Connection.register_table` does the
+/// like for plain Blood values.
+pub fn create_table(conn: chdb.Connection, name: str, schema: arrow.Schema, batches: [arrow.RecordBatch]) -> chdb.WriteStats needs { chdb.Sys } fails { chdb.Error, arrow.Error } {
+    // Both streams are encoded before chDB is asked for anything. Whatever
+    // the Arrow side can refuse (a batch that does not have this schema, a
+    // type the package cannot write) is then refused while there is nothing
+    // to take back. Encoding the rows after the table existed left an empty
+    // table behind when a batch did not match.
+    let no_batches: Vec<arrow.RecordBatch> = Vec.new()
+    let empty = arrow.write_stream(schema, no_batches)?
+    let rows = arrow.write_stream(schema, batches)?
+    // First an empty table with the right columns. chDB works the columns
+    // out itself, from a stream that holds the schema and no rows, which
+    // reaches it as a parameter so that no byte of it is read as SQL.
+    let created = conn.query_with_params(
+        "CREATE TEMPORARY TABLE {name:Identifier} ENGINE = Memory AS SELECT * FROM format(ArrowStream, {stream:String})",
+        .CSV,
+        [chdb.Param.identifier("name", name), chdb.Param.of("stream", empty)])?
+    chdb.QueryResult.close(move created)
+    // Then the rows. From here on only chDB can refuse.
+    let filled: Result<chdb.WriteStats, chdb.Error> = try { .Ok(fill(conn, name, rows)?) } catch { e => .Err(e) }
+    match filled {
+        .Ok(stats) => stats
+        .Err(e) => {
+            // A table that could not be filled is not left behind half made.
+            drop_quietly(conn, name)
+            fail e
+        }
+    }
+}
+
+// Sends an encoded Arrow stream as the rows of the table `name`.
+priv fn fill(conn: chdb.Connection, name: str, rows: std.bytes.Bytes) -> chdb.WriteStats needs { chdb.Sys } fails { chdb.Error } {
+    let ins = conn.insert_stream_with_params("INSERT INTO {name:Identifier}", .ArrowStream, [chdb.Param.identifier("name", name)])?
+    defer chdb.InsertStream.close(move ins)
+    ins.append(rows.view_of())?
+    ins.finish()?
+}
+
+priv fn drop_quietly(conn: chdb.Connection, name: str) needs { chdb.Sys } {
+    let dropped: bool = try {
+        let r = conn.query_with_params("DROP TEMPORARY TABLE IF EXISTS {name:Identifier}", .CSV, [chdb.Param.identifier("name", name)])?
+        chdb.QueryResult.close(move r)
+        true
+    } catch { chdb.Error { .. } => false }
+    let _ = dropped
+}

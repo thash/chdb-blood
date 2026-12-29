@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The control: correct use, which has to be accepted. If this one is refused,
+// the harness is broken and the other cases prove nothing.
+//
+// expect: ok
+namespace misuse
+
+fn run() needs { chdb.Sys, std.tasks.Tasks } fails { chdb.Error, arrow.Error } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    defer chdb.Connection.close(move conn)
+    let result = conn.query("SELECT 1", .CSV)?
+    defer chdb.QueryResult.close(move result)
+    let _ = result.to_bytes()
+    let stream = conn.query_stream("SELECT 1", .CSV)?
+    defer chdb.QueryStream.close(move stream)
+    let _ = stream.next()?
+    let ins = conn.insert_stream("INSERT INTO t", .CSV)?
+    defer chdb.InsertStream.close(move ins)
+    ins.append("1\n")?
+    let _ = ins.finish()?
+    let batches = chdb.arrow.query_stream(conn, "SELECT 1")?
+    defer chdb.arrow.BatchStream.close(move batches)
+
+    // An interrupter is what another task may hold while this one queries.
+    let stop = conn.interrupter()
+    defer chdb.Interrupter.close(move stop)
+    scope {
+        let watchdog = fork { stop.interrupt() }
+        let answered: bool = try { let _ = conn.query_bytes("SELECT 2", .CSV)?; true } catch { chdb.Error { .. } => false }
+        std.tasks.Task.join_ok(move watchdog)
+        let _ = answered
+    }
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+            _ => 2
+        }
+    }
+}

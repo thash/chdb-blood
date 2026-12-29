@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Writing a parameter as a struct literal, which would skip the escaping that
+// keeps its value intact.
+//
+// expect: privacy_violation
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let p = chdb.Param { name: "path", text: "C:\\temp" }
+    let _ = p.name()
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

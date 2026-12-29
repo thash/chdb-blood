@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// A differential test of the columnar reader in table.blood.
+//
+// chDB makes random data for a random table structure (`generateRandom`) and
+// returns every column twice: as it is, which `query_table` decodes from
+// chDB's buffers, and as the text of `toString`, which chDB renders itself.
+// The test renders the decoded values by the same rules and compares the two.
+// A disagreement means that the reader misread a buffer: an offset, a NULL
+// map, the seam between two chunks, a level of nesting.
+//
+// The hand-written tests in table_tests.blood and nested_tests.blood say what
+// each type reads as. This one is here for the combinations nobody thought
+// of. The generator is seeded, so a failure names a structure that can be
+// run again.
+
+// One of the types whose text form is unambiguous. Floats are left out
+// (Blood and ClickHouse print them differently) and so are the types whose
+// random values fall outside what the Blood type holds (Decimal128,
+// DateTime64, Date32); those have tests of their own.
+priv fn random_scalar(mut rng: std.rand.Rng) -> str {
+    let names = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "String", "Date", "DateTime('UTC')", "Decimal(9, 2)", "Decimal(18, 4)", "Bool"]
+    names[rng.below(names.len())].clone()
+}
+
+// A random type, nested at most `depth` levels.
+priv fn random_type(mut rng: std.rand.Rng, depth: u64) -> str {
+    let pick = if depth == 0 { rng.below(3) } else { rng.below(8) }
+    if pick == 0 {
+        return random_scalar(mut rng)
+    }
+    if pick == 1 {
+        return "Nullable(${random_scalar(mut rng)})"
+    }
+    if pick == 2 {
+        return "LowCardinality(String)"
+    }
+    if pick <= 5 {
+        return "Array(${random_type(mut rng, depth - 1)})"
+    }
+    if pick == 6 {
+        let out = "Tuple("
+        for i in 0..(1 + rng.below(3)) {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push(random_type(mut rng, depth - 1))
+        }
+        out.push(")")
+        return out
+    }
+    let key = if rng.below(2) == 0 { "String" } else { "Int32" }
+    "Map($key, ${random_type(mut rng, depth - 1)})"
+}
+
+priv fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+// Appends the value at `row` of `c` as ClickHouse's `toString` writes it.
+// `nested` says the value is inside an Array, Tuple or Map, where text and
+// dates are quoted.
+priv fn render_as_clickhouse(c: Column, row: u64, nested: bool, mut out: std.bytes.Bytes) fails { Error } {
+    if c.is_null(row) {
+        out.push_str("NULL")
+        return
+    }
+    let kind = c.kind()
+    if kind == Kind.Int {
+        out.push_str("${c.get<i64>(row)?}")
+        return
+    }
+    if kind == Kind.UInt {
+        out.push_str("${c.get<u64>(row)?}")
+        return
+    }
+    if kind == Kind.Bool {
+        out.push_str(if c.get<bool>(row)? { "true" } else { "false" })
+        return
+    }
+    if kind == Kind.Text {
+        let bytes = c.get<std.bytes.Bytes>(row)?
+        if !nested {
+            out.push_bytes(bytes.view_of())
+            return
+        }
+        out.push_byte(39)
+        for i in 0..bytes.len() {
+            let b = bytes.view_of()[i]
+            // The escapes of ClickHouse's quoted strings; every other byte
+            // is written as it is.
+            if b == 39 { out.push_str("\\'") }
+            else if b == 92 { out.push_str("\\\\") }
+            else if b == 10 { out.push_str("\\n") }
+            else if b == 9 { out.push_str("\\t") }
+            else if b == 0 { out.push_str("\\0") }
+            else if b == 13 { out.push_str("\\r") }
+            else if b == 8 { out.push_str("\\b") }
+            else if b == 12 { out.push_str("\\f") }
+            else { out.push_byte(b) }
+        }
+        out.push_byte(39)
+        return
+    }
+    if kind == Kind.Date || kind == Kind.DateTime {
+        if nested {
+            out.push_byte(39)
+        }
+        if kind == Kind.Date {
+            out.push_str(std.time.format_date(c.get<std.time.Date>(row)?))
+        } else {
+            // Seconds since the epoch, shown in UTC, which is the zone the
+            // random columns are declared with.
+            let seconds = c.get<i64>(row)?
+            out.push_str(std.time.format_date(std.time.civil_from_days(seconds / 86400)))
+            let of_day = seconds % 86400
+            out.push_str(" ${two_digits(of_day / 3600)}:${two_digits(of_day % 3600 / 60)}:${two_digits(of_day % 60)}")
+        }
+        if nested {
+            out.push_byte(39)
+        }
+        return
+    }
+    if kind == Kind.Decimal {
+        // ClickHouse leaves out the zeros at the end of the fraction.
+        let text = c.get<decimal.Decimal>(row)?.to_str()
+        if std.text.contains(text, ".") {
+            let end = text.len()
+            while end > 0 && text[(end - 1)..end] == "0" {
+                end -= 1
+            }
+            if end > 0 && text[(end - 1)..end] == "." {
+                end -= 1
+            }
+            out.push_str(text[0..end])
+        } else {
+            out.push_str(text)
+        }
+        return
+    }
+    if kind == Kind.Array || kind == Kind.Map {
+        let .Some(range) = c.element_range(row) else {
+            fail internal_error("no element range in `${c.name()}`")
+        }
+        let .Some(elements) = c.child(0) else {
+            fail internal_error("no elements in `${c.name()}`")
+        }
+        out.push_str(if kind == Kind.Array { "[" } else { "{" })
+        for i in range.0..range.1 {
+            if i > range.0 {
+                out.push_str(",")
+            }
+            if kind == Kind.Array {
+                render_as_clickhouse(elements, i, true, mut out)?
+            } else {
+                // The elements of a Map are (key, value) tuples.
+                let .Some(keys) = elements.child(0) else { fail internal_error("no keys in `${c.name()}`") }
+                let .Some(values) = elements.child(1) else { fail internal_error("no values in `${c.name()}`") }
+                render_as_clickhouse(keys, i, true, mut out)?
+                out.push_str(":")
+                render_as_clickhouse(values, i, true, mut out)?
+            }
+        }
+        out.push_str(if kind == Kind.Array { "]" } else { "}" })
+        return
+    }
+    if kind == Kind.Tuple {
+        out.push_str("(")
+        for k in 0..c.child_count() {
+            let .Some(element) = c.child(k) else { fail internal_error("no element $k in `${c.name()}`") }
+            if k > 0 {
+                out.push_str(",")
+            }
+            render_as_clickhouse(element, row, true, mut out)?
+        }
+        out.push_str(")")
+        return
+    }
+    fail internal_error("`${c.name()}` is ${c.type_name()}, which this test does not render")
+}
+
+// Decodes `rows` random rows of `structure` and returns the first place
+// where the decoded value and chDB's own text differ, or "" if there is none.
+priv fn first_difference(conn: Connection, structure: str, columns: u64, seed: u64, rows: u64) -> str needs { Sys } fails { Error } {
+    let select = ""
+    for k in 0..columns {
+        if k > 0 {
+            select.push(", ")
+        }
+        select.push("c$k, ifNull(toString(c$k), 'NULL') AS t$k")
+    }
+    // Blocks of 600 rows, so that every column is joined from several chunks.
+    let table = conn.query_table_with_params(
+        "SELECT $select FROM generateRandom({structure:String}, {seed:UInt64}, 6, 3) LIMIT {rows:UInt64} SETTINGS max_block_size = 600",
+        [Param.of("structure", structure), Param.of("seed", seed), Param.of("rows", rows)])?
+    if table.row_count() != rows {
+        return "${table.row_count()} rows instead of $rows for $structure"
+    }
+    let mine = std.bytes.Bytes.new()
+    for k in 0..columns {
+        let .Some(value) = table.column(2 * k) else { fail internal_error("no column c$k") }
+        let .Some(text) = table.column(2 * k + 1) else { fail internal_error("no column t$k") }
+        for row in 0..rows {
+            mine.clear()
+            render_as_clickhouse(value, row, false, mut mine)?
+            let theirs = text.get<std.bytes.Bytes>(row)?
+            if !std.bytes.eq(mine.view_of(), theirs.view_of()) {
+                return "seed $seed, row $row of c$k ${value.type_name()}: decoded as ${std.text.from_utf8_lossy(mine.view_of())}, chDB says ${std.text.from_utf8_lossy(theirs.view_of())}"
+            }
+        }
+    }
+    ""
+}
+
+test "random nested tables decode to the text chDB itself gives for them" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rng = std.rand.seeded(20261230)
+        for round in 0..60 {
+            let columns = 1 + rng.below(4)
+            let structure = ""
+            for k in 0..columns {
+                if k > 0 {
+                    structure.push(", ")
+                }
+                structure.push("c$k ${random_type(mut rng, 3)}")
+            }
+            assert first_difference(conn, structure, columns, round + 1, 2500)? == ""
+        }
+    }
+}

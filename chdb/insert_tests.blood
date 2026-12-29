@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests for streaming INSERT against the real libchdb.
+
+priv const EVENTS: str = "CREATE TABLE events (id UInt64, name String) ENGINE = MergeTree ORDER BY id"
+
+// What starting an insert stream fails with; code 0 and an empty message if
+// it starts (the stream is then cancelled).
+priv fn start_failure(conn: Connection, sql: str, format: Format) -> Error needs { Sys } {
+    try {
+        let ins = conn.insert_stream(sql, format)?
+        InsertStream.close(move ins)
+        Error { kind: .Query, code: 0, message: "" }
+    } catch { e => e }
+}
+
+// Appends `rows` CSV lines "<i>,<name>" one call per line.
+priv fn append_rows(mut ins: InsertStream, rows: u64, name: str) needs { Sys } fails { Error } {
+    for i in 0..rows {
+        ins.append("$i,\"$name\"\n")?
+    }
+}
+
+@derive(Copy, Show)
+priv struct Stop {}
+
+// Starts an insert, appends one row, and then fails for a reason of its own.
+// The `defer` is what releases the stream on that path.
+priv fn insert_then_fail(conn: Connection) needs { Sys } fails { Error, Stop } {
+    let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+    defer InsertStream.close(move ins)
+    ins.append("1,\"never written\"\n")?
+    fail Stop {}
+}
+
+test "rows appended in pieces arrive as one input" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream("INSERT INTO events (id, name)", .CSV)?
+        defer InsertStream.close(move ins)
+        // The second piece ends in the middle of a row, inside a quoted field.
+        ins.append("1,\"one\"\n")?
+        ins.append("2,\"tw")?
+        ins.append("o\"\n3,\"three\"\n")?
+        let stats = ins.finish()?
+        assert stats.rows_written == 3
+        assert stats.bytes_written > 0
+        assert stats.elapsed >= 0.0
+
+        assert conn.query_str("SELECT id, name FROM events ORDER BY id", .CSV)? == "1,\"one\"\n2,\"two\"\n3,\"three\"\n"
+    }
+}
+
+test "the connection takes no other statement while an insert is open" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let other = db.connect()?
+        defer Connection.close(move other)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+        defer InsertStream.close(move ins)
+        ins.append("1,\"one\"\n")?
+
+        // 36 is BAD_ARGUMENTS.
+        let refused: Error = try { let _ = conn.query_bytes("SELECT 1", .CSV)?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert refused.code == 36
+        assert std.text.contains(refused.message, "streaming insert is active")
+        let second = start_failure(conn, "INSERT INTO events", .CSV)
+        assert std.text.contains(second.message, "already active")
+
+        // Another connection of the same database is not held up.
+        assert other.query_str("SELECT 1", .CSV)? == "1\n"
+
+        let stats = ins.finish()?
+        assert stats.rows_written == 1
+        // Finishing frees the connection, even before the stream is closed.
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "1\n"
+    }
+}
+
+test "rows chDB cannot parse fail the insert when it is finished" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+        defer InsertStream.close(move ins)
+        ins.append("20,\"twenty\"\nnot-a-number,\"x\"\n")?
+        // 27 is CANNOT_PARSE_INPUT_ASSERTION_FAILED.
+        let failed: Error = try { let _ = ins.finish()?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert failed.kind == ErrorKind.Query
+        assert failed.code == 27
+        assert std.text.contains(failed.message, "not-a-number")
+
+        // A finished stream takes nothing more, and has no second finish.
+        let again: Error = try { ins.append("21,\"x\"\n")?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert again.kind == ErrorKind.Argument
+        let twice: Error = try { let _ = ins.finish()?; Error { kind: .Query, code: 0, message: "" } } catch { e => e }
+        assert twice.kind == ErrorKind.Argument
+
+        // The good row before the bad one was not written, and the failed
+        // finish freed the connection as a successful one does.
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "0\n"
+    }
+}
+
+test "an append that chDB refuses ends the insert and frees the connection" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let other = db.connect()?
+        defer Connection.close(move other)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream("INSERT INTO events", .CSV)?.with_buffer_size(0)
+        defer InsertStream.close(move ins)
+        ins.append("1,\"one\"\nnot-a-number,\"x\"\n")?
+
+        // chDB parses in the background, so the bad row is noticed some time
+        // after the call that brought it. Keep appending, with a pause that
+        // chDB itself provides, until an append is refused.
+        let refused: Option<Error> = .None
+        for _attempt in 0..200 {
+            let _ = other.query_bytes("SELECT sleep(0.01)", .CSV)?
+            let outcome: Option<Error> = try { ins.append("2,\"two\"\n")?; .None } catch { e => .Some(e) }
+            if outcome is .Some(e) {
+                refused = .Some(e)
+                break
+            }
+        }
+        let .Some(e) = refused else {
+            assert false
+            return
+        }
+        assert e.code == 27
+        assert std.text.contains(e.message, "not-a-number")
+
+        // The stream is still held, yet the connection takes statements again
+        // at once, and the stream itself is over.
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "0\n"
+        let kind: ErrorKind = try { let _ = ins.finish()?; ErrorKind.Query } catch { e => e.kind }
+        assert kind == ErrorKind.Argument
+    }
+}
+
+test "a statement that cannot be a streaming INSERT is refused at the start" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        // Unknown table, not an INSERT, a syntax error, an unknown format.
+        assert start_failure(conn, "INSERT INTO nowhere", .CSV).code == 60
+        assert start_failure(conn, "SELECT 1", .CSV).code == 36
+        assert start_failure(conn, "INSRT INTO events", .CSV).code == 62
+        assert start_failure(conn, "INSERT INTO events", .Named("NoSuchFormat")).code == 73
+        // Data or a FORMAT clause in the statement itself: chDB calls it a
+        // LOGICAL_ERROR (49).
+        assert start_failure(conn, "INSERT INTO events VALUES (1, 'inline')", .CSV).code == 49
+        assert start_failure(conn, "INSERT INTO events FORMAT CSV", .CSV).code == 49
+
+        // None of the refusals left a stream behind.
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "0\n"
+    }
+}
+
+test "closing without finish abandons the rows" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        {
+            let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+            defer InsertStream.close(move ins)
+            ins.append("1,\"one\"\n")?
+            ins.flush()?
+            // No finish: leaving the block closes the stream and drops the row.
+        }
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "0\n"
+    }
+}
+
+test "defer releases the stream when the code around it fails" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let stopped = try { insert_then_fail(conn)?; false } catch {
+            Stop { .. } => true
+            Error { .. } => false
+        }
+        assert stopped
+        // If the stream were still open, this would be refused with code 36.
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "0\n"
+    }
+}
+
+test "an insert without rows finishes with nothing written" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+        defer InsertStream.close(move ins)
+        ins.append("")?
+        let stats = ins.finish()?
+        assert stats.rows_written == 0
+        assert stats.bytes_written == 0
+    }
+}
+
+test "JSONEachRow input keeps Japanese text and NUL bytes" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream("INSERT INTO events", .JSONEachRow)?
+        defer InsertStream.close(move ins)
+        ins.append("{\"id\": 1, \"name\": \"日本語\"}\n")?
+        ins.append("{\"id\": 2, \"name\": \"a\\u0000b\"}\n")?
+        let stats = ins.finish()?
+        assert stats.rows_written == 2
+
+        assert conn.query_str("SELECT name, length(name) FROM events ORDER BY id", .TSVRaw)? == "日本語\t9\na\x00b\t3\n"
+    }
+}
+
+test "binary input may contain any byte" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE TABLE numbers_in (n UInt32) ENGINE = Memory", .CSV)?
+
+        // RowBinary: each UInt32 is four little-endian bytes, most of them 0.
+        let ins = conn.insert_stream("INSERT INTO numbers_in", .RowBinary)?
+        defer InsertStream.close(move ins)
+        // A string literal has to be text, so the bytes are spelled as numbers.
+        let two_values: Vec<u8> = [1, 0, 0, 0, 0, 1, 0, 0]
+        let half_a_value: Vec<u8> = [255, 255]
+        ins.append(two_values)?
+        ins.append(half_a_value)?
+        ins.append(half_a_value)?
+        let stats = ins.finish()?
+        assert stats.rows_written == 3
+        assert conn.query_str("SELECT n FROM numbers_in ORDER BY n", .CSV)? == "1\n256\n4294967295\n"
+    }
+}
+
+test "an insert can take named parameters" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream_with_params("INSERT INTO {table:Identifier}", .CSV, [Param.identifier("table", "events")])?
+        defer InsertStream.close(move ins)
+        ins.append("60,\"sixty\"\n")?
+        let stats = ins.finish()?
+        assert stats.rows_written == 1
+        assert conn.query_str("SELECT name FROM events WHERE id = 60", .CSV)? == "\"sixty\"\n"
+
+        // A NUL byte in a parameter is refused before chDB is called.
+        let kind: ErrorKind = try {
+            let bad = conn.insert_stream_with_params("INSERT INTO {table:Identifier}", .CSV, [Param.identifier("table", "a\x00b")])?
+            InsertStream.close(move bad)
+            ErrorKind.Query
+        } catch { e => e.kind }
+        assert kind == ErrorKind.Argument
+    }
+}
+
+test "every buffer size writes the same rows" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        // Unbuffered, a buffer smaller than a row, one that holds a few rows,
+        // and the default.
+        let sizes: Vec<u64> = [0, 1, 40, 65536]
+        for size in sizes {
+            let _ = conn.query_bytes("TRUNCATE TABLE events", .CSV)?
+            let ins = conn.insert_stream("INSERT INTO events", .CSV)?.with_buffer_size(size)
+            defer InsertStream.close(move ins)
+            append_rows(mut ins, 1000, "行")?
+            // One piece larger than any of the buffers, sent after small ones.
+            ins.append(std.text.repeat("5000,\"big\"\n", 10000))?
+            append_rows(mut ins, 10, "tail")?
+            let stats = ins.finish()?
+            assert stats.rows_written == 11010
+            assert conn.query_str("SELECT count(), countIf(name = '行'), countIf(name = 'big'), countIf(name = 'tail'), sum(id) FROM events", .CSV)? == "11010,1000,10000,10,50499545\n"
+        }
+    }
+}
+
+test "two hundred thousand rows appended one at a time" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+        defer InsertStream.close(move ins)
+        append_rows(mut ins, 200000, "row")?
+        let stats = ins.finish()?
+        assert stats.rows_written == 200000
+        assert conn.query_str("SELECT count(), sum(id) FROM events", .CSV)? == "200000,19999900000\n"
+    }
+}
+
+test "inserts repeat on one connection, and a query stream may stay open across one" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+        let _ = conn.query_bytes(EVENTS, .CSV)?
+
+        for round in 0..20 {
+            let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+            defer InsertStream.close(move ins)
+            ins.append("$round,\"r\"\n")?
+            let _ = ins.finish()?
+        }
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "20\n"
+
+        let numbers = conn.query_stream("SELECT number FROM numbers(200000)", .CSV)?
+        defer QueryStream.close(move numbers)
+        let ins = conn.insert_stream("INSERT INTO events", .CSV)?
+        defer InsertStream.close(move ins)
+        ins.append("100,\"during a stream\"\n")?
+        let chunk = std.bytes.Bytes.new()
+        assert numbers.next_into(mut chunk)?
+        assert !chunk.is_empty()
+        let _ = ins.finish()?
+        assert conn.query_str("SELECT count() FROM events", .CSV)? == "21\n"
+    }
+}

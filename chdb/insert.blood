@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Streaming INSERT: the statement goes first, then the rows are pushed in
+/// pieces, so that data larger than memory can be loaded.
+///
+/// ```blood
+/// let ins = conn.insert_stream("INSERT INTO events (id, name)", .CSV)?
+/// defer chdb.InsertStream.close(move ins)
+/// for line in lines {
+///     ins.append(line)?
+/// }
+/// let stats = ins.finish()?
+/// ```
+namespace chdb
+
+// How much `append` gathers before it hands the bytes to chDB. Every hand-over
+// is a call into C in which chDB copies the bytes and wakes its parser:
+// measured with 2 million short CSV rows, one call per row took 1.24 s and
+// calls of 4 KiB or more took 0.25 to 0.29 s.
+priv const DEFAULT_INSERT_BUFFER: u64 = 65536
+
+/// A streaming INSERT in progress. `finish` commits what was appended; close
+/// the stream with `chdb.InsertStream.close(move stream)` in every case.
+/// Closing a stream that was not finished abandons the insert, which is what
+/// makes `defer chdb.InsertStream.close(move stream)` the right clean-up for
+/// every way out of the surrounding code, failures included.
+///
+/// From its start until `finish`, chDB refuses every other statement on the
+/// same connection with code 36; use a second connection for those. The
+/// stream borrows its connection, so the compiler refuses to close the
+/// connection before the stream.
+///
+/// The insert is not one transaction. chDB writes a block of rows to the
+/// table whenever it has parsed enough of them (about a million rows in one
+/// measurement), so other connections can see part of a large insert before
+/// it is finished, and an abandoned or failed insert keeps the blocks that
+/// were already written.
+pub linear struct InsertStream {
+    priv raw: u64
+    priv conn: view Connection
+    // Bytes that `append` has accepted and chDB has not seen yet.
+    priv pending: std.bytes.Bytes
+    // `pending` is handed over once it holds this much; 0 hands every append
+    // over at once.
+    priv buffer_size: u64
+    // Set by `finish`, whether or not it succeeded: the input has ended.
+    priv finished: bool
+}
+
+/// What a finished insert did.
+@derive(Copy, Show)
+pub struct WriteStats {
+    /// Rows written, including rows that materialized views wrote because of
+    /// this insert.
+    rows_written: u64
+    /// Bytes written, counted as `rows_written` is.
+    bytes_written: u64
+    /// Time chDB spent on the insert, in seconds.
+    elapsed: f64
+}
+
+/// Starts a streaming INSERT. `sql` is the statement without data and without
+/// a FORMAT clause, such as `"INSERT INTO t (a, b)"`; `format` is the input
+/// format of the bytes that will be appended (`.CSV`, `.JSONEachRow`,
+/// `.Parquet`, ...).
+pub fn Connection.insert_stream(conn: Connection, sql: str, format: Format) -> InsertStream needs { Sys } fails { Error } {
+    let format_name = format.name()
+    let returned = Sys.stream_insert_n(ConnHandle { raw: conn.raw }, sql, format_name)
+    started(returned, conn)?
+}
+
+/// Starts a streaming INSERT with named parameters, for a statement such as
+/// `"INSERT INTO {table:Identifier}"`. See `query_with_params` for how values
+/// are bound.
+pub fn Connection.insert_stream_with_params(conn: Connection, sql: str, format: Format, params: [Param]) -> InsertStream needs { Sys } fails { Error } {
+    let raw = call_with_params(ConnHandle { raw: conn.raw }, sql, format.name(), params, .InsertStream)?
+    let returned: Option<InsertHandle> = if raw == 0 { .None } else { .Some(InsertHandle { raw }) }
+    started(returned, conn)?
+}
+
+// Turns what a begin function returned into an `InsertStream`, or releases it
+// and raises the error it carries.
+priv fn started(returned: Option<InsertHandle>, conn: view Connection) -> InsertStream needs { Sys } fails { Error } {
+    let .Some(handle) = returned else {
+        fail Error { kind: .Query, code: 0, message: "chDB returned no insert stream" }
+    }
+    // chDB returns a handle even when the statement was refused, and reports
+    // the refusal through the handle. Such a handle must not be finished
+    // (chdb_stream_done then answers "Invalid or closed connection"), only
+    // destroyed.
+    if insert_error(handle) is .Some(e) {
+        Sys.destroy_insert_stream(handle)
+        fail e
+    }
+    InsertStream { raw: handle.raw, conn, pending: std.bytes.Bytes.new(), buffer_size: DEFAULT_INSERT_BUFFER, finished: false }
+}
+
+// Copies the error an insert stream carries, if any. chDB reports it as text
+// only, so the code is the number that text starts with.
+priv fn insert_error(handle: InsertHandle) -> Option<Error> needs { Sys } {
+    let .Some(text) = Sys.stream_insert_error(handle) else {
+        return .None
+    }
+    let message = copy_c_text(text)
+    .Some(Error { kind: .Query, code: code_in_message(message), message })
+}
+
+/// Sets how many bytes `append` gathers before handing them to chDB. The
+/// default, 64 KiB, suits rows appended one at a time; 0 hands every append
+/// over at once.
+pub fn InsertStream.with_buffer_size(move stream: InsertStream, bytes: u64) -> InsertStream {
+    let InsertStream { raw, conn, pending, buffer_size: _, finished } = move stream
+    InsertStream { raw, conn, pending, buffer_size: bytes, finished }
+}
+
+/// Adds `data` to the insert. The bytes are in the stream's input format and
+/// may end anywhere, even in the middle of a row: chDB reads the appended
+/// pieces as one continuous input.
+///
+/// chDB parses in the background, so bytes it cannot parse are reported by a
+/// later `append` or by `finish`, not necessarily by the call that brought
+/// them. Once any call on the stream has failed, the insert is over: the
+/// stream takes no more data, and the connection is free for other
+/// statements.
+pub fn InsertStream.append(mut stream: InsertStream, data: [u8]) needs { Sys } fails { Error } {
+    if stream.finished {
+        fail already_finished()
+    }
+    if stream.buffer_size > 0 && data.len() < stream.buffer_size {
+        stream.pending.push_bytes(data)
+        if stream.pending.len() >= stream.buffer_size {
+            stream.flush()?
+        }
+        return
+    }
+    // Large pieces skip the buffer, which saves copying them twice; what was
+    // gathered before goes first to keep the order.
+    stream.flush()?
+    if send(InsertHandle { raw: stream.raw }, data) is .Some(e) {
+        stream.abandon()
+        fail e
+    }
+}
+
+/// Hands the bytes gathered so far to chDB. `finish` does this itself; call it
+/// to bound how long appended rows wait in this process.
+pub fn InsertStream.flush(mut stream: InsertStream) needs { Sys } fails { Error } {
+    if stream.finished || stream.pending.is_empty() {
+        return
+    }
+    // The buffer is taken out for the call and put back empty, so that its
+    // storage serves the next rows. Empty also when chDB refused the bytes:
+    // they must not be sent a second time.
+    let bytes = std.mem.replace(mut stream.pending, std.bytes.Bytes.new())
+    let refusal = send(InsertHandle { raw: stream.raw }, bytes)
+    bytes.clear()
+    stream.pending = bytes
+    if refusal is .Some(e) {
+        stream.abandon()
+        fail e
+    }
+}
+
+// Hands `data` to chDB and returns the refusal, if chDB refused it.
+priv fn send(handle: InsertHandle, data: [u8]) -> Option<Error> needs { Sys } {
+    if data.len() == 0 || Sys.stream_append(handle, data) == 0 {
+        return .None
+    }
+    if insert_error(handle) is .Some(e) {
+        return .Some(e)
+    }
+    // Seen when the connection was interrupted: chDB then refuses the data
+    // and keeps the reason (code 394) for `finish`.
+    .Some(Error { kind: .Query, code: 0, message: "chDB refused the appended data without saying why; the insert may have been interrupted" })
+}
+
+// Ends a stream that chDB has refused data on. Until a refused stream is
+// cancelled, finished or destroyed, chDB keeps answering every statement on
+// its connection with "a streaming insert is active" (code 36), so leaving
+// that to `close` would make the connection unusable for as long as the
+// caller holds the stream.
+priv fn InsertStream.abandon(mut stream: InsertStream) needs { Sys } {
+    stream.finished = true
+    Sys.stream_cancel_insert(InsertHandle { raw: stream.raw })
+}
+
+priv fn already_finished() -> Error {
+    Error { kind: .Argument, code: 0, message: "the insert stream is already finished" }
+}
+
+/// Ends the input, waits until chDB has written every row, and reports what
+/// was written. Call it once, after the last `append`. If it fails, rows that
+/// chDB had not written to the table yet are lost. Either way the stream
+/// takes no more data, the connection is free again, and the stream still has
+/// to be closed.
+pub fn InsertStream.finish(mut stream: InsertStream) -> WriteStats needs { Sys } fails { Error } {
+    if stream.finished {
+        fail already_finished()
+    }
+    // Set first: whatever happens below, this stream has had its one finish.
+    stream.finished = true
+    let handle = InsertHandle { raw: stream.raw }
+    // A refusal of the last bytes is not raised yet. chdb_stream_done has to
+    // run in any case, because it is what releases the connection, and it
+    // reports the same failure with its code.
+    let refusal = send(handle, stream.pending)
+    stream.pending.clear()
+    let .Some(result) = Sys.stream_done(handle) else {
+        fail Error { kind: .Query, code: 0, message: "chDB returned no result for the finished insert" }
+    }
+    defer Sys.destroy_query_result(result)
+    if take_error(result) is .Some(e) {
+        fail e
+    }
+    // Not expected: chDB refused the bytes and then called the insert a success.
+    if refusal is .Some(e) {
+        fail e
+    }
+    WriteStats {
+        rows_written: Sys.result_rows_written(result),
+        bytes_written: Sys.result_bytes_written(result),
+        elapsed: Sys.result_elapsed(result),
+    }
+}
+
+/// Closes the stream. If `finish` was not called, or failed, the insert is
+/// abandoned: bytes that chDB has not written to the table yet are dropped,
+/// and blocks it has already written stay, as described on `InsertStream`.
+pub fn InsertStream.close(move stream: InsertStream) needs { Sys } {
+    let InsertStream { raw, conn: _, pending: _, buffer_size: _, finished: _ } = move stream
+    // chdb_destroy_insert_stream cancels a stream that chDB has not finalized,
+    // so no separate cancel call is needed.
+    Sys.destroy_insert_stream(InsertHandle { raw })
+}

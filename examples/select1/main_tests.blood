@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace select1
+
+// No chdb_shutdown() here: after it, chDB refuses to start again in the same
+// process, and other tests may share this process.
+test "SELECT 1 comes back as one CSV line" {
+    provide { Chdb } {
+        let out = select_one()?
+        assert out.len() == 2
+        assert out.to_str()? == "1\n"
+    }
+}

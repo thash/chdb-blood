@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests for reading Array, Map and Tuple cells, and dates and times.
+
+// The single cell of `SELECT <expr> AS v`.
+priv fn cell<T: FromCell>(conn: Connection, expr: str) -> T needs { Sys } fails { Error } {
+    conn.query_table("SELECT $expr AS v")?.get<T>(0, 0)?
+}
+
+// The message of the decode error that reading `expr` as a `T` raises; empty
+// if it reads.
+priv fn refusal<T: FromCell>(conn: Connection, expr: str) -> str needs { Sys } {
+    try { let _ = cell<T>(conn, expr)?; "" } catch { e => if e.kind == ErrorKind.Decode { e.message } else { "not a decode error: ${e.message}" } }
+}
+
+@derive(Row)
+priv struct Tagged {
+    id: u64
+    tags: Vec<str>
+    point: (f64, f64)
+    attrs: Vec<(str, i32)>
+    seen: Option<std.time.Date>
+}
+
+test "an Array reads as a Vec of its elements" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert cell<Vec<u8>>(conn, "[1, 2, 3]")? == [1, 2, 3]
+        assert cell<Vec<i64>>(conn, "[-5, 9223372036854775807]")? == [-5, 9223372036854775807]
+        assert cell<Vec<str>>(conn, "['a', 'bc', '', '日本語']")? == ["a", "bc", "", "日本語"]
+        assert cell<Vec<f64>>(conn, "[1.5, -0.25]")? == [1.5, -0.25]
+        assert cell<Vec<bool>>(conn, "[true, false]")? == [true, false]
+        assert cell<Vec<u8>>(conn, "emptyArrayUInt8()")?.len() == 0
+        assert cell<Vec<Option<u8>>>(conn, "[NULL, 5]")? == [.None, .Some(5)]
+        assert cell<Vec<Vec<u8>>>(conn, "[[1, 2], [], [3]]")? == [[1, 2], [], [3]]
+        assert cell<Vec<decimal.Decimal>>(conn, "[toDecimal64(1.5, 2)]")?[0].to_str() == "1.50"
+        // LowCardinality is delivered as the plain values.
+        assert cell<Vec<str>>(conn, "[toLowCardinality('x'), toLowCardinality('y')]")? == ["x", "y"]
+
+        // One array per row, of different lengths, the first of them empty.
+        let table = conn.query_table("SELECT range(number) AS v FROM numbers(4)")?
+        assert table.get<Vec<u64>>(0, 0)?.len() == 0
+        assert table.get<Vec<u64>>(0, 1)? == [0]
+        assert table.get<Vec<u64>>(0, 3)? == [0, 1, 2]
+    }
+}
+
+test "a Tuple reads as a Blood tuple" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let pair = cell<(u8, str)>(conn, "(1, 'x')")?
+        assert pair.0 == 1 && pair.1 == "x"
+        let named = cell<(i32, str)>(conn, "CAST((7, 'y'), 'Tuple(id Int32, name String)')")?
+        assert named.0 == 7 && named.1 == "y"
+        let triple = cell<(u8, f64, str)>(conn, "(1, 2.5, 'three')")?
+        assert triple.0 == 1 && triple.1 == 2.5 && triple.2 == "three"
+        let four = cell<(u8, u8, u8, Option<u8>)>(conn, "(1, 2, 3, NULL)")?
+        assert four.0 == 1 && four.2 == 3 && four.3 is .None
+        // A tuple inside a tuple, and an array inside one.
+        let deep = cell<((u8, u8), Vec<str>)>(conn, "((1, 2), ['a'])")?
+        assert deep.0.1 == 2 && deep.1 == ["a"]
+
+        let missing = cell<Option<(i32, str)>>(conn, "CAST(NULL, 'Nullable(Tuple(Int32, String))')")?
+        assert missing is .None
+
+        assert std.text.contains(refusal<(u8, str, u8)>(conn, "(1, 'x')"), "a tuple of 3")
+        assert std.text.contains(refusal<(u8, u8)>(conn, "(1, 'x')"), "`v.1`")
+    }
+}
+
+test "a Map reads as its pairs, in order" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let pairs = cell<Vec<(str, u8)>>(conn, "map('k1', 1, 'k2', 2)")?
+        assert pairs.len() == 2
+        assert pairs[0].0 == "k1" && pairs[0].1 == 1
+        assert pairs[1].0 == "k2" && pairs[1].1 == 2
+
+        let lists = cell<Vec<(str, Vec<u8>)>>(conn, "map('a', [1, 2], 'b', [])")?
+        assert lists[0].1 == [1, 2] && lists[1].1.len() == 0
+
+        let inner = cell<Vec<(u8, Vec<(str, str)>)>>(conn, "map(1, map('x', 'y'))")?
+        assert inner[0].0 == 1 && inner[0].1[0].0 == "x" && inner[0].1[0].1 == "y"
+
+        assert cell<Vec<(str, u8)>>(conn, "CAST(map(), 'Map(String, UInt8)')")?.len() == 0
+        let records = cell<Vec<(u8, str)>>(conn, "[(1, 'a'), (2, 'b')]")?
+        assert records[1].0 == 2 && records[1].1 == "b"
+    }
+}
+
+test "struct rows can have Array, Tuple, Map and date fields" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rows = conn.query_as<Tagged>("
+            SELECT number AS id,
+                   arrayMap(x -> concat('tag', toString(x)), range(number)) AS tags,
+                   (number / 2, -toFloat64(number)) AS point,
+                   map('n', toInt32(number)) AS attrs,
+                   if(number = 1, NULL, toDate('2026-01-01') + number) AS seen
+            FROM numbers(3) ORDER BY id")?
+        assert rows.len() == 3
+        assert rows[0].tags.len() == 0
+        assert rows[2].tags == ["tag0", "tag1"]
+        assert rows[2].point.0 == 1.0 && rows[2].point.1 == -2.0
+        assert rows[2].attrs[0].0 == "n" && rows[2].attrs[0].1 == 2
+        assert rows[1].seen is .None
+        assert rows[2].seen == .Some(std.time.date(2026, 1, 3)?)
+    }
+}
+
+test "nested values keep their place across the chunks of a large result" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // 200000 rows arrive in several chunks, each with offsets that start
+        // again at zero.
+        let table = conn.query_table("
+            SELECT arrayMap(x -> number + x, range(number % 4)) AS a,
+                   (number, toString(number)) AS t,
+                   map(toString(number), number % 7) AS m
+            FROM numbers(200000)")?
+        assert table.row_count() == 200000
+        let total: u64 = 0
+        // Rows around the first chunk boundary (65409 rows per chunk) and the last row.
+        let probes: Vec<u64> = [0, 1, 65407, 65408, 65409, 65410, 130817, 130818, 199999]
+        for row in probes {
+            let a = table.get<Vec<u64>>(0, row)?
+            assert a.len() == row % 4
+            for k in 0..a.len() {
+                assert a[k] == row + k
+            }
+            let t = table.get<(u64, str)>(1, row)?
+            assert t.0 == row && t.1 == "$row"
+            let m = table.get<Vec<(str, u8)>>(2, row)?
+            assert m.len() == 1 && m[0].0 == "$row" && m[0].1.to_u64() == row % 7
+            total += a.len()
+        }
+        assert total == 0 + 1 + 3 + 0 + 1 + 2 + 1 + 2 + 3
+        // Every array, summed: each block of four rows holds 0 + 1 + 2 + 3 elements.
+        let .Some(column) = table.column(0) else {
+            assert false
+            return
+        }
+        let .Some(elements) = column.child(0) else {
+            assert false
+            return
+        }
+        assert elements.len() == 200000 / 4 * 6
+    }
+}
+
+test "a column describes its children" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let table = conn.query_table("SELECT [10, 20, 30] AS a, CAST((7, 'y'), 'Tuple(id Int32, name String)') AS t, (1, 2) AS u, map('k', 1.5) AS m")?
+        let .Some(a) = table.column(0) else {
+            assert false
+            return
+        }
+        assert a.kind() == Kind.Array
+        assert a.child_count() == 1
+        assert a.element_range(0) == .Some((0, 3))
+        assert a.element_range(1) is .None
+        assert a.child(0) is .Some(e) && e.name() == "a[]" && e.type_name() == "UInt8" && e.len() == 3 && e.get<u8>(2)? == 30
+
+        let .Some(t) = table.column(1) else {
+            assert false
+            return
+        }
+        assert t.kind() == Kind.Tuple
+        assert t.child_count() == 2
+        assert t.element_range(0) is .None
+        assert t.child(0) is .Some(e) && e.name() == "t.id" && e.kind() == Kind.Int
+        assert t.child(1) is .Some(e) && e.name() == "t.name" && e.kind() == Kind.Text
+        assert t.child(2) is .None
+
+        assert table.column(2) is .Some(u) && u.child(1) is .Some(e) && e.name() == "u.1"
+
+        let .Some(m) = table.column(3) else {
+            assert false
+            return
+        }
+        assert m.kind() == Kind.Map
+        assert m.child(0) is .Some(pairs) && pairs.kind() == Kind.Tuple && pairs.name() == "m[]" &&
+            pairs.child(0) is .Some(k) && k.name() == "m[].keys" &&
+            pairs.child(1) is .Some(v) && v.name() == "m[].values" && v.kind() == Kind.Float
+    }
+}
+
+test "the kind of a column is the same with and without rows" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // With rows the kind comes from the layout chDB reports, without rows
+        // from the type name. The two must agree.
+        let cases: Vec<(str, Kind)> = [
+            ("toInt8(1)", .Int), ("toInt64(1)", .Int), ("toUInt8(1)", .UInt), ("toUInt64(1)", .UInt),
+            ("toFloat32(1)", .Float), ("toFloat64(1)", .Float), ("true", .Bool),
+            ("'text'", .Text), ("toFixedString('ab', 2)", .Bytes), ("toLowCardinality('x')", .Text),
+            ("toNullable('x')", .Text), ("toNullable(toInt32(1))", .Int),
+            ("toDate('2026-01-01')", .Date), ("toDate32('2026-01-01')", .Date),
+            ("toDateTime('2026-01-01 00:00:00')", .DateTime), ("toDateTime64('2026-01-01 00:00:00', 3)", .DateTime),
+            ("toTime('01:02:03')", .Time), ("CAST('01:02:03.5', 'Time64(3)')", .Time),
+            ("toDecimal32(1, 2)", .Decimal), ("toDecimal128(1, 2)", .Decimal), ("toDecimal256(1, 2)", .Decimal),
+            ("toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')", .Bytes), ("toIPv4('10.0.0.1')", .UInt), ("toIPv6('::1')", .Bytes),
+            ("toInt128(1)", .Bytes), ("toUInt256(1)", .Bytes), ("toIntervalDay(3)", .Int),
+            ("CAST('a', 'Enum8(\\'a\\' = 1)')", .Int), ("CAST('a', 'Enum16(\\'a\\' = 1)')", .Int),
+            ("[1]", .Array), ("map('a', 1)", .Map), ("(1, 'x')", .Tuple),
+            ("CAST('{\"a\": 1}', 'JSON')", .Text),
+        ]
+        for case in cases {
+            let with_rows = conn.query_table("SELECT ${case.0} AS v")?
+            let without = conn.query_table("SELECT ${case.0} AS v WHERE 0")?
+            assert with_rows.column(0) is .Some(c) && c.kind() == case.1
+            assert without.column(0) is .Some(c) && c.kind() == case.1 && c.len() == 0
+        }
+    }
+}
+
+test "dates and times read as std.time values" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert cell<std.time.Date>(conn, "toDate('2026-12-29')")? == std.time.date(2026, 12, 29)?
+        assert cell<std.time.Date>(conn, "toDate('1970-01-01')")? == std.time.date(1970, 1, 1)?
+        // Date32 reaches before 1970 and past 2149.
+        assert cell<std.time.Date>(conn, "toDate32('1900-01-01')")? == std.time.date(1900, 1, 1)?
+        assert cell<std.time.Date>(conn, "toDate32('2299-12-31')")? == std.time.date(2299, 12, 31)?
+        assert cell<Option<std.time.Date>>(conn, "CAST(NULL, 'Nullable(Date)')")? is .None
+        assert cell<Vec<std.time.Date>>(conn, "[toDate('2026-01-01'), toDate('2026-12-31')]")?[1] == std.time.date(2026, 12, 31)?
+
+        // 1798588799 seconds after the epoch, whichever zone the column is in.
+        let instant = std.time.Timestamp { ns: 1798588799000000000 }
+        assert cell<std.time.Timestamp>(conn, "toDateTime('2026-12-29 23:59:59', 'UTC')")? == instant
+        assert cell<std.time.Timestamp>(conn, "toDateTime('2026-12-30 08:59:59', 'Asia/Tokyo')")? == instant
+        assert std.time.format_rfc3339(instant) == "2026-12-29T23:59:59Z"
+
+        assert cell<std.time.Timestamp>(conn, "toDateTime64('2026-12-29 23:59:59.123', 3, 'UTC')")?.ns == 1798588799123000000
+        assert cell<std.time.Timestamp>(conn, "toDateTime64('2026-12-29 23:59:59.123456789', 9, 'UTC')")?.ns == 1798588799123456789
+        assert cell<std.time.Timestamp>(conn, "toDateTime64('2026-12-29 23:59:59', 0, 'UTC')")?.ns == 1798588799000000000
+        // Before the epoch.
+        assert cell<std.time.Timestamp>(conn, "toDateTime64('1969-12-31 23:59:58.5', 3, 'UTC')")?.ns == -1500000000
+        assert cell<std.time.Timestamp>(conn, "toDateTime64('1900-01-01 00:00:00', 3, 'UTC')")?.ns == -2208988800000000000
+
+        assert cell<std.time.Duration>(conn, "toTime('12:34:56')")?.ns == 45296000000000
+        assert cell<std.time.Duration>(conn, "CAST('12:34:56.789', 'Time64(3)')")?.ns == 45296789000000
+
+        // The plain integers are still there for those who want them.
+        assert cell<u16>(conn, "toDate('2026-12-29')")? == 20816
+        assert cell<u32>(conn, "toDateTime('2026-12-29 23:59:59', 'UTC')")? == 1798588799
+
+        // A DateTime64 can name instants that 64 bits of nanoseconds cannot.
+        assert std.text.contains(refusal<std.time.Timestamp>(conn, "toDateTime64('2299-12-31 00:00:00', 3, 'UTC')"), "outside the range")
+        assert std.text.contains(refusal<std.time.Date>(conn, "toDateTime('2026-12-29 23:59:59', 'UTC')"), "std.time.Date")
+        assert std.text.contains(refusal<std.time.Timestamp>(conn, "toDate('2026-12-29')"), "std.time.Timestamp")
+    }
+}
+
+test "dates and instants bind as parameters and name the same moment" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let day = std.time.date(2026, 2, 28)?
+        let table = conn.query_table_with_params("SELECT {d:Date} AS d, {d:Date32} AS d32", [Param.of("d", day)])?
+        assert table.get<std.time.Date>(0, 0)? == day
+        assert table.get<std.time.Date>(1, 0)? == day
+        let old = std.time.date(1900, 1, 1)?
+        assert conn.query_table_with_params("SELECT {d:Date32} AS d", [Param.of("d", old)])?.get<std.time.Date>(0, 0)? == old
+
+        // Whole seconds fit a DateTime in any zone, and a DateTime64.
+        let moments: Vec<i64> = [0, 5, 9999, 10000, 1798588799, 4294967295]
+        for seconds in moments {
+            let t = std.time.Timestamp { ns: seconds * 1000000000 }
+            let back = conn.query_table_with_params(
+                "SELECT {t:DateTime('UTC')} AS a, {t:DateTime('Asia/Tokyo')} AS b, {t:DateTime64(3, 'America/New_York')} AS c",
+                [Param.of("t", t)])?
+            assert back.get<std.time.Timestamp>(0, 0)? == t
+            assert back.get<std.time.Timestamp>(1, 0)? == t
+            assert back.get<std.time.Timestamp>(2, 0)? == t
+        }
+
+        // Fractions and instants before the epoch need a DateTime64.
+        let fine: Vec<i64> = [1, 999999999, 1000000001, 1798588799123456789, -1000000000, -1500000000, -2208988800000000000]
+        for ns in fine {
+            let t = std.time.Timestamp { ns }
+            let back = conn.query_table_with_params("SELECT {t:DateTime64(9, 'UTC')} AS a", [Param.of("t", t)])?
+            assert back.get<std.time.Timestamp>(0, 0)? == t
+        }
+
+        // A fraction is refused for a plain DateTime rather than dropped.
+        let half = std.time.Timestamp { ns: 1798588799500000000 }
+        let code: i32 = try { let _ = conn.query_table_with_params("SELECT {t:DateTime('UTC')} AS a", [Param.of("t", half)])?; 0 } catch { e => e.code }
+        assert code == 457
+
+        // chDB misreads the last second before the epoch, so it is refused too.
+        let just_before = std.time.Timestamp { ns: -500000000 }
+        let refused: Error = try {
+            let _ = conn.query_table_with_params("SELECT {t:DateTime64(9, 'UTC')} AS a", [Param.of("t", just_before)])?
+            Error { kind: .Query, code: 0, message: "" }
+        } catch { e => e }
+        assert refused.code != 0
+        assert std.text.contains(refused.message, "last second before 1970")
+
+        // Inside an Array every instant reads correctly, that second included.
+        let many: Vec<std.time.Timestamp> = [just_before, std.time.Timestamp { ns: 5000000000 }, std.time.Timestamp { ns: 0 }, half]
+        let echoed = conn.query_table_with_params("SELECT {ts:Array(DateTime64(9, 'UTC'))} AS a", [Param.of("ts", many)])?.get<Vec<std.time.Timestamp>>(0, 0)?
+        assert echoed == many
+        let days: Vec<std.time.Date> = [day, old]
+        let dates = conn.query_table_with_params("SELECT {ds:Array(Date32)} AS a", [Param.of("ds", days)])?.get<Vec<std.time.Date>>(0, 0)?
+        assert dates == days
+    }
+}
+
+test "an element of the wrong type is named in the error" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert std.text.contains(refusal<Vec<str>>(conn, "[1, 2]"), "`v[]` is UInt8")
+        assert std.text.contains(refusal<Vec<u8>>(conn, "[1, NULL]"), "`v[]` is NULL")
+        assert std.text.contains(refusal<Vec<u8>>(conn, "(1, 2)"), "Vec")
+        assert std.text.contains(refusal<Vec<(str, str)>>(conn, "map('a', 1)"), "`v[].values`")
+        assert std.text.contains(refusal<u8>(conn, "[1]"), "Array(UInt8)")
+        assert std.text.contains(refusal<Vec<u8>>(conn, "[300]"), "does not fit u8")
+    }
+}

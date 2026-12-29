@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Runs one SQL statement and streams its output to stdout:
+//
+//   query SQL [FORMAT]
+//
+// The output is written chunk by chunk through one reused buffer, so memory use
+// does not grow with the size of the result:
+//
+//   query "SELECT number FROM numbers(100000000)" | tail -1
+namespace query
+
+priv const USAGE: str = "usage: query SQL [FORMAT]
+
+Runs SQL in an in-memory chDB database and prints its output as FORMAT
+(default CSV). A SELECT is streamed, so its result may be larger than memory.
+"
+
+// Returns false if the reader of stdout went away before the end.
+fn run(sql: str, format: chdb.Format) -> bool needs { chdb.Sys, std.sys.Stdio } fails { chdb.Error, std.sys.IoError } {
+    let db = chdb.Database.open_memory()?
+    defer chdb.Database.close(move db)
+    let conn = db.connect()?
+    defer chdb.Connection.close(move conn)
+    // chDB streams only statements that return rows from a query. It refuses
+    // the others, and anything it cannot parse, with a message rather than a
+    // code of its own, so this goes by the message; if a later version words
+    // it differently, the only loss is the fallback below.
+    let opened: Option<chdb.QueryStream> = try { .Some(conn.query_stream(sql, format)?) } catch {
+        chdb.Error { kind, code, message } => {
+            if !std.text.starts_with(message, "Streaming query is not supported") {
+                fail chdb.Error { kind, code, message }
+            }
+            .None
+        }
+    }
+    let .Some(stream) = opened else {
+        // DESCRIBE, SHOW, CREATE, INSERT and the like. Their output is small,
+        // and running the statement this way also turns a syntax error into
+        // ClickHouse's own message instead of "not supported".
+        let whole = conn.query_bytes(sql, format)?
+        return std.sys.Stdio.write_out_or_broken_pipe(whole)?
+    }
+    // Defers run last-in first-out: the stream is closed before the connection
+    // it borrows, which is the only order the compiler accepts.
+    defer chdb.QueryStream.close(move stream)
+
+    let chunk = std.bytes.Bytes.new()
+    while stream.next_into(mut chunk)? {
+        if !std.sys.Stdio.write_out_or_broken_pipe(chunk)? {
+            // For example `query ... | head -1`. Returning closes the stream
+            // early, which cancels the query inside chDB.
+            return false
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 1 || args.len() > 2 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    // The format comes from the command line, so it can be any name
+    // ClickHouse knows; chDB reports an unknown one when the query runs.
+    let format: chdb.Format = if args.len() == 2 { .Named(args[1].clone()) } else { .CSV }
+    provide { chdb.Sys } {
+        let code: u8 = try { let _ = run(args[0], format)?; 0 } catch {
+            chdb.Error { message, .. } => { std.sys.Stdio.eprintln("query: $message"); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("query: cannot write to stdout"); 1 }
+        }
+        // Everything is closed by now, so the engine's threads can be joined.
+        let _ = chdb.shutdown()
+        code
+    }
+}

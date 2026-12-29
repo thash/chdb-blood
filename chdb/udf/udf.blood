@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Writing a ClickHouse scalar function in Blood.
+///
+/// Four pieces make a function. The first is the function itself, as ordinary
+/// Blood: it gets the arguments of a block of rows as a `chdb.Table` and
+/// returns one value per row.
+///
+/// ```blood
+/// fn with_tax(args: chdb.Table) -> chdb.ColumnValues fails { chdb.Error } {
+///     let out: Vec<f64> = Vec.with_capacity(args.row_count())
+///     for row in 0..args.row_count() {
+///         out.push(args.get<f64>(0, row)? * 1.1)
+///     }
+///     chdb.ColumnValues.of(out)
+/// }
+/// ```
+///
+/// The second is the entry point, the C function chDB calls. In Blood that
+/// is a function marked `@c_fn` with exactly these seven parameters, and all
+/// it does is pass them on:
+///
+/// ```blood
+/// @c_fn("with_tax")
+/// pub fn with_tax_entry(user_data: u64, schema: chdb.ArgumentSchema, arguments: chdb.Arguments,
+///                       result_schema: chdb.ResultSchema, result: chdb.ResultArray,
+///                       error: chdb.ErrorBuffer, error_size: chdb.ErrorSize) -> i32
+///     needs { chdb.Sys, chdb.udf.Callbacks }
+/// {
+///     chdb.udf.run(chdb.udf.Call { schema, arguments, result_schema, result, error, error_size }) { args => try with_tax(args) }
+/// }
+/// ```
+///
+/// The third gives the entry point's address to Blood code:
+///
+/// ```blood
+/// pub extern service Entry {
+///     @c_symbol("with_tax")
+///     fn with_tax() -> std.ffi.CFn<fn(u64, chdb.ArgumentSchema, chdb.Arguments, chdb.ResultSchema,
+///                                     chdb.ResultArray, chdb.ErrorBuffer, chdb.ErrorSize) -> i32>;
+/// }
+/// ```
+///
+/// The fourth registers it:
+///
+/// ```blood
+/// conn.create_scalar_function("with_tax", chdb.ScalarFunction.new(["Float64"], "Float64"), Entry.with_tax())?
+/// // SELECT with_tax(price) FROM items
+/// ```
+///
+/// The program's own package lists the entry point under `ffi.symbols`, and
+/// wires `provide { chdb.Sys, chdb.udf.Callbacks, Entry }` where it registers
+/// the function.
+///
+/// Why so many pieces: chDB calls a C function pointer, and Blood does not
+/// let a closure or a Blood function value be stored where C could find it
+/// later. A function that C may call has to be written down as one, by the
+/// program that owns it.
+///
+/// chDB calls the entry point once per block of rows, on any of its threads
+/// and on several at once, so the function must not depend on anything but
+/// its arguments. A failure it raises fails the query with its message. A
+/// trap in it (an index out of bounds, say) ends the whole process, as a trap
+/// does anywhere else.
+namespace chdb.udf
+
+// struct ArrowSchema and struct ArrowArray of the Arrow C Data Interface, as
+// the release callbacks need them: copied out whole, changed, copied back.
+// Every pointer is carried as a number and never followed by Blood code.
+@repr(C)
+priv struct SchemaFields {
+    format: u64
+    name: u64
+    metadata: u64
+    flags: i64
+    n_children: i64
+    children: u64
+    dictionary: u64
+    release: u64
+    private_data: u64
+}
+
+@repr(C)
+priv struct ArrayFields {
+    length: i64
+    null_count: i64
+    offset: i64
+    n_buffers: i64
+    n_children: i64
+    buffers: u64
+    children: u64
+    dictionary: u64
+    release: u64
+    private_data: u64
+}
+
+// A malloc block to free: the `private_data` of a released struct.
+@repr(transparent) @derive(Copy)
+priv struct Block { priv raw: u64 }
+
+priv const SCHEMA_BYTES: u64 = 72
+priv const ARRAY_BYTES: u64 = 80
+
+/// The C side of this package: the addresses of its two release callbacks,
+/// for chDB to call, and the libc functions the callbacks use.
+///
+/// The callbacks call libc through this service and not through `chdb.Sys`,
+/// because Blood lets a C-callable function of a fetched package use only an
+/// `extern service` that its own package declares: there is no Blood caller
+/// who could hand it another one.
+pub extern service Callbacks {
+    @c_symbol("chdb_udf_release_schema")
+    priv fn release_schema() -> std.ffi.CFn<fn(chdb.ReleasedSchema) -> ()>;
+    @c_symbol("chdb_udf_release_array")
+    priv fn release_array() -> std.ffi.CFn<fn(chdb.ReleasedArray) -> ()>;
+    // void * memcpy(void * dest, const void * src, size_t n);   (libc)
+    // One declaration per pair of types; the handle is the address chDB passed.
+    priv fn load_schema(mut dst: SchemaFields, src: chdb.ReleasedSchema, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn store_schema(dst: chdb.ReleasedSchema, src: SchemaFields, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn load_array(mut dst: ArrayFields, src: chdb.ReleasedArray, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn store_array(dst: chdb.ReleasedArray, src: ArrayFields, n: std.ffi.CSize) -> u64 = "memcpy";
+    // void free(void * ptr);   (libc)
+    priv fn free(block: Block) = "free";
+}
+
+/// Called by chDB when it has taken the Arrow type of a result. Frees the
+/// one block `chdb.write_result` allocated for it.
+@c_fn("chdb_udf_release_schema")
+pub fn release_schema_entry(schema: chdb.ReleasedSchema) needs { Callbacks } {
+    let fields = SchemaFields { format: 0, name: 0, metadata: 0, flags: 0, n_children: 0, children: 0, dictionary: 0, release: 0, private_data: 0 }
+    let _ = Callbacks.load_schema(mut fields, schema, std.ffi.CSize.from_u64(SCHEMA_BYTES))
+    // A release callback of NULL is how Arrow marks a struct as released;
+    // releasing it again must do nothing.
+    if fields.release == 0 {
+        return
+    }
+    if fields.private_data != 0 {
+        Callbacks.free(Block { raw: fields.private_data })
+    }
+    let released = SchemaFields { release: 0, private_data: 0, ..fields }
+    let _ = Callbacks.store_schema(schema, released, std.ffi.CSize.from_u64(SCHEMA_BYTES))
+}
+
+/// Called by chDB when it has taken the values of a result. Frees the one
+/// block `chdb.write_result` allocated for them.
+@c_fn("chdb_udf_release_array")
+pub fn release_array_entry(array: chdb.ReleasedArray) needs { Callbacks } {
+    let fields = ArrayFields { length: 0, null_count: 0, offset: 0, n_buffers: 0, n_children: 0, buffers: 0, children: 0, dictionary: 0, release: 0, private_data: 0 }
+    let _ = Callbacks.load_array(mut fields, array, std.ffi.CSize.from_u64(ARRAY_BYTES))
+    if fields.release == 0 {
+        return
+    }
+    if fields.private_data != 0 {
+        Callbacks.free(Block { raw: fields.private_data })
+    }
+    let released = ArrayFields { release: 0, private_data: 0, ..fields }
+    let _ = Callbacks.store_array(array, released, std.ffi.CSize.from_u64(ARRAY_BYTES))
+}
+
+/// What chDB passes to an entry point, gathered into one value for `run`.
+@derive(Copy)
+pub struct Call {
+    schema: chdb.ArgumentSchema
+    arguments: chdb.Arguments
+    result_schema: chdb.ResultSchema
+    result: chdb.ResultArray
+    error: chdb.ErrorBuffer
+    error_size: chdb.ErrorSize
+}
+
+/// Runs one call of a scalar function: reads the arguments into a `Table`,
+/// gives it to `body`, and hands what `body` returns to chDB. The return
+/// value is what the entry point returns to chDB: 0, or 1 after writing the
+/// reason into the error buffer.
+///
+/// `body` gets one row per row of the block and has to return exactly that
+/// many values. It returns a `Result`, because a closure that C calls into
+/// has no caller to fail to: write `{ args => try my_function(args) }`.
+pub fn run(call: Call, body: chdb.Table -> Result<chdb.ColumnValues, chdb.Error>) -> i32 needs { chdb.Sys, Callbacks } {
+    let failure: Option<chdb.Error> = try {
+        let arguments = chdb.read_arguments(call.schema, call.arguments)?
+        match body(arguments) {
+            .Ok(result) => {
+                chdb.write_result(call.result_schema, call.result, result, arguments.row_count(), Callbacks.release_schema(), Callbacks.release_array())?
+                .None
+            }
+            .Err(e) => .Some(e)
+        }
+    } catch { e => .Some(e) }
+    if failure is .Some(e) {
+        chdb.write_error(call.error, call.error_size, e.message)
+        return 1
+    }
+    0
+}
+
+/// A failure for a function body to raise, with `message` as the text chDB
+/// reports.
+pub fn failure(message: str) -> chdb.Error {
+    chdb.Error { kind: .Argument, code: 0, message: message.clone() }
+}

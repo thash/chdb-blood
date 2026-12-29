@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// The compile-time side of `@derive(chdb.Row)`.
+///
+/// The compiler calls `derive_row` with a description of the struct the derive
+/// was written on, and gets back the bodies of the two functions of `chdb.Row`.
+/// For
+///
+/// ```blood
+/// @derive(chdb.Row)
+/// struct City { name: str, population: u64 }
+/// ```
+///
+/// the result is the same as writing by hand:
+///
+/// ```blood
+/// impl chdb.Row for City {
+///     fn columns() -> Vec<str> { ["name", "population"] }
+///     fn from_row(t: chdb.Table, row: u64, map: [u32]) -> City fails { chdb.Error } {
+///         City {
+///             name: chdb.internal.cell<str>(t, row, map, 0)?,
+///             population: chdb.internal.cell<u64>(t, row, map, 1)?,
+///         }
+///     }
+/// }
+/// ```
+namespace chdb
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// The deriver named by `@deriver(chdb.derive_row, ...)` on `chdb.Row`.
+@budget(max_steps: 500000)
+pub fn derive_row(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        std.meta.DefShape.Struct { linear: true, .. } => {
+            fail refused("", "chdb.Row cannot be derived for a linear struct")
+        }
+        _ => {
+            fail refused("", "chdb.Row can only be derived for a struct")
+        }
+    }
+    if std.meta.is_positional(fields.view_of()) {
+        fail refused("", "chdb.Row needs a struct with named fields, to match them to column names")
+    }
+    if fields.len() == 0 {
+        fail refused("", "chdb.Row needs at least one field")
+    }
+    let cell = std.meta.declared_use(s, "chdb.internal.cell")?
+
+    let b = std.meta.builder(s)
+    // The three parameters of `from_row`.
+    let table = std.meta.param(mut b, 0u32)
+    let row = std.meta.param(mut b, 1u32)
+    let map = std.meta.param(mut b, 2u32)
+
+    let names: Vec<std.meta.Expr> = Vec.with_capacity(fields.len())
+    let inits: Vec<std.meta.FieldInit> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let name = f.name.clone()
+        names.push(quote { $name })
+        // `cell` is generic in the field's type, so a field whose type has no
+        // `FromCell` impl is refused by the compiler where the struct is declared.
+        let slot = std.meta.u64_lit(mut b, i)
+        let call: std.meta.Expr = quote { $cell::<$(f.ty)>($table, $row, $map, $slot) }
+        let value: std.meta.Expr = quote { $call? }
+        inits.push(std.meta.FieldInit { name: f.name, value })
+    }
+    let columns_body: std.meta.Expr = quote { [..$names] }
+    let row_body: std.meta.Expr = std.meta.quote_record(mut b, s.target, inits)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "columns", overflow: std.meta.OverflowMode.Default, body: columns_body },
+        std.meta.ImplFn { name: "from_row", overflow: std.meta.OverflowMode.Default, body: row_body },
+    ])
+}

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// A program that uses `chdb`, `chdb.arrow`, `chdb.session` and `chdb.udf` the
+// way every program outside this repository does: as packages fetched from
+// Git. It is
+// not a member of the workspace; `fetched/run.sh` builds it against a
+// throw-away clone. See that script for why this is worth checking.
+namespace consumer
+
+fn shout(args: chdb.Table) -> chdb.ColumnValues fails { chdb.Error } {
+    let out: Vec<str> = Vec.with_capacity(args.row_count())
+    for row in 0..args.row_count() {
+        out.push("${args.get<str>(0, row)?}!")
+    }
+    chdb.ColumnValues.of(out)
+}
+
+@c_fn("consumer_shout")
+pub fn shout_entry(user_data: u64, schema: chdb.ArgumentSchema, arguments: chdb.Arguments, result_schema: chdb.ResultSchema, result: chdb.ResultArray, error: chdb.ErrorBuffer, error_size: chdb.ErrorSize) -> i32 needs { chdb.Sys, chdb.udf.Callbacks } {
+    chdb.udf.run(chdb.udf.Call { schema, arguments, result_schema, result, error, error_size }) { args => try shout(args) }
+}
+
+pub extern service Entry {
+    @c_symbol("consumer_shout")
+    fn shout() -> std.ffi.CFn<fn(u64, chdb.ArgumentSchema, chdb.Arguments, chdb.ResultSchema, chdb.ResultArray, chdb.ErrorBuffer, chdb.ErrorSize) -> i32>;
+}
+
+@derive(chdb.Row)
+struct Line {
+    n: u64
+    text: str
+}
+
+fn run() -> str needs { chdb.Sys, Entry, std.sys.Fs, std.sys.Env } fails { chdb.Error } {
+    // A database in a temporary directory, which goes through `chdb.session`
+    // and the file system access the program grants it.
+    let session = chdb.session.Session.temporary()?
+    defer chdb.session.Session.close(move session)
+    let conn = session.connection()
+
+    // A scalar function, which goes through the callbacks of `chdb.udf`.
+    conn.create_scalar_function("shout", chdb.ScalarFunction.new(["String"], "String"), Entry.shout())?
+    // Rows as structs, which goes through the deriver of `chdb`.
+    let lines = conn.query_as<Line>("SELECT number AS n, shout(toString(number)) AS text FROM numbers(3)")?
+    let out = ""
+    for line in lines {
+        out.push("${line.n}=${line.text} ")
+    }
+    // Arrow record batches, which goes through `chdb.arrow` and Blood's `arrow`.
+    let rows = try { chdb.arrow.query(conn, "SELECT number FROM numbers(5)")?.row_count() } catch {
+        chdb.Error { kind, code, message } => { fail chdb.Error { kind, code, message } }
+        _ => { fail chdb.Error { kind: .Decode, code: 0, message: "the Arrow result could not be decoded" } }
+    }
+    out.push("arrow=$rows")
+    // A table of Blood values, which goes through the block `chdb` gives
+    // chDB together with the address of libc's free.
+    let ids: Vec<u64> = [10, 20, 30]
+    conn.register_table("host", chdb.HostTable.new().with_column("id", chdb.ColumnValues.of(ids)))?
+    let total = conn.query_table("SELECT sum(id) AS s FROM host")?.get<u64>(0, 0)?
+    out.push(" host=$total")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let code: u8 = try { std.sys.Stdio.eprintln(run()?); 0 } catch {
+            chdb.Error { message, .. } => { std.sys.Stdio.eprintln("consumer: $message"); 1 }
+        }
+        let _ = chdb.shutdown()
+        code
+    }
+}

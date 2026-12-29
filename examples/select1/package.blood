@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+Package {
+    name: "select1"
+    version: "0.1.0"
+    entry: "select1.main"
+    caps: [.Stdio]
+    ffi: Ffi {
+        symbols: [
+            "chdb_open",
+            "chdb_connect_database",
+            "chdb_query_n",
+            "chdb_result_error",
+            "chdb_result_buffer",
+            "chdb_result_length",
+            "chdb_destroy_query_result",
+            "chdb_close_conn",
+            "chdb_close_database",
+            "chdb_shutdown",
+            "memcpy",
+            "usleep",
+        ]
+        common: Link {
+            libs: ["chdb"]
+            ld_flags: ["-L/usr/local/lib"]
+        }
+    }
+}

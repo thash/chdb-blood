@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests for binding Blood values to placeholders. Each one sends a value
+// through chDB's parameter parser and reads it back as a typed cell, so what
+// is compared is the value, not its text.
+
+// The single cell of `SELECT {v:<type>} AS v` with `value` bound to `v`.
+priv fn echo<T: ToParam, R: FromCell>(conn: Connection, type_name: str, value: T) -> R needs { Sys } fails { Error } {
+    conn.query_table_with_params("SELECT {v:$type_name} AS v", [Param.of("v", value)])?.get<R>(0, 0)?
+}
+
+// The single text cell of `sql` with `param` bound.
+priv fn text_of(conn: Connection, sql: str, move param: Param) -> str needs { Sys } fails { Error } {
+    conn.query_table_with_params(sql, [param])?.get<str>(0, 0)?
+}
+
+test "text arrives exactly, whatever characters it holds" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let samples: Vec<str> = [
+            "plain",
+            "",
+            // Backslashes that chDB would read as a tab and a newline.
+            "C:\\temp\\new",
+            "a real\ttab and a real\nnewline and\ra return",
+            "a NUL\x00inside",
+            "it's \"quoted\"",
+            // The two characters chDB reads as NULL when they are not escaped.
+            "\\N",
+            "NULL",
+            "ends with a backslash\\",
+            "\\x41 is not an A here",
+            "日本語のテキスト、絵文字 🎉",
+            "'); DROP TABLE users; --",
+            "{braces} and [brackets]",
+        ]
+        for s in samples {
+            assert echo<str, str>(conn, "String", s)? == s
+            assert echo<str, u64>(conn, "UInt64", "${s.len()}")? == s.len()
+        }
+    }
+}
+
+test "the text chDB receives is the escaped form" {
+    assert Param.of("p", "C:\\temp").text() == "C:\\\\temp"
+    assert Param.of("p", "a\tb\nc").text() == "a\\tb\\nc"
+    assert Param.of("p", "a\x00b").text() == "a\\0b"
+    // A quote needs no escape when the text is the whole value.
+    assert Param.of("p", "it's").text() == "it's"
+    let words: Vec<str> = ["it's", "a\\b"]
+    assert Param.of("p", words).text() == "['it\\'s', 'a\\\\b']"
+    assert Param.null("p").text() == "\\N"
+    let none: Option<i64> = .None
+    assert Param.of("p", none).text() == "\\N"
+    let holes: Vec<Option<i64>> = [.Some(1), .None]
+    assert Param.of("p", holes).text() == "[1, NULL]"
+    assert Param.of("p", true).text() == "true"
+    assert Param.of("p", -5i8).text() == "-5"
+    assert Param.of("p", 0.1f64).text() == "0.1"
+    assert Param.identifier("p", "a\\b").text() == "a\\b"
+    assert Param.raw("p", "(1, 'x')").text() == "(1, 'x')"
+    assert Param.of("p", 7u8).name() == "p"
+}
+
+test "integers of every width arrive at both ends of their range" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert echo<i8, i8>(conn, "Int8", -128)? == -128
+        assert echo<i8, i8>(conn, "Int8", 127)? == 127
+        assert echo<i16, i16>(conn, "Int16", -32768)? == -32768
+        assert echo<i32, i32>(conn, "Int32", 2147483647)? == 2147483647
+        assert echo<i64, i64>(conn, "Int64", -9223372036854775807 - 1)? == -9223372036854775807 - 1
+        assert echo<i64, i64>(conn, "Int64", 9223372036854775807)? == 9223372036854775807
+        assert echo<u8, u8>(conn, "UInt8", 255)? == 255
+        assert echo<u16, u16>(conn, "UInt16", 65535)? == 65535
+        assert echo<u32, u32>(conn, "UInt32", 4294967295)? == 4294967295
+        assert echo<u64, u64>(conn, "UInt64", 18446744073709551615)? == 18446744073709551615
+    }
+}
+
+test "floats arrive bit for bit, with NaN and the infinities" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let values: Vec<f64> = [0.0, 0.1, -2.5, 1e300, 5e-324, 0.30000000000000004, 1.7976931348623157e308, 123456789.125]
+        for x in values {
+            assert echo<f64, f64>(conn, "Float64", x)? == x
+        }
+        // Negative zero equals zero, so look at the sign bit.
+        let zero: f64 = 0.0
+        let negative_zero: f64 = -zero
+        assert echo<f64, f64>(conn, "Float64", negative_zero)?.to_bits() == negative_zero.to_bits()
+
+        let infinity: f64 = 1.0 / zero
+        assert echo<f64, f64>(conn, "Float64", infinity)? == infinity
+        assert echo<f64, f64>(conn, "Float64", -infinity)? == -infinity
+        let not_a_number: f64 = zero / zero
+        let back = echo<f64, f64>(conn, "Float64", not_a_number)?
+        assert back != back
+
+        let single: f32 = 0.1
+        assert echo<f32, f32>(conn, "Float32", single)? == single
+        let largest: f32 = 3.4028235e38
+        assert echo<f32, f32>(conn, "Float32", largest)? == largest
+    }
+}
+
+test "bool, Decimal and NULL" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert echo<bool, bool>(conn, "Bool", true)?
+        assert !echo<bool, bool>(conn, "Bool", false)?
+
+        let amount = decimal.Decimal.parse_exact("-1234567.89")?
+        assert echo<decimal.Decimal, decimal.Decimal>(conn, "Decimal(12, 2)", amount)?.to_str() == "-1234567.89"
+
+        let nothing: Option<i32> = .None
+        assert echo<Option<i32>, Option<i32>>(conn, "Nullable(Int32)", nothing)? is .None
+        assert echo<Option<i32>, Option<i32>>(conn, "Nullable(Int32)", .Some(7))? == .Some(7)
+        let no_text: Option<str> = .None
+        assert echo<Option<str>, Option<str>>(conn, "Nullable(String)", no_text)? is .None
+        // Text that merely looks like NULL stays text.
+        assert echo<Option<str>, Option<str>>(conn, "Nullable(String)", .Some("\\N"))? == .Some("\\N")
+        assert echo<Option<str>, Option<str>>(conn, "Nullable(String)", .Some("NULL"))? == .Some("NULL")
+        assert echo<Option<str>, Option<str>>(conn, "Nullable(String)", .Some(""))? == .Some("")
+
+        let params = [Param.null("v")]
+        assert conn.query_table_with_params("SELECT {v:Nullable(Date)} AS v", params)?.column(0) is .Some(c) && c.is_null(0)
+    }
+}
+
+test "bytes that are not text arrive as they are" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // Every byte value once, which is not valid UTF-8.
+        let every = std.bytes.Bytes.new()
+        for b in 0..256 {
+            every.push_byte(b.to_u8())
+        }
+        let back = echo<std.bytes.Bytes, std.bytes.Bytes>(conn, "String", every)?
+        assert std.bytes.eq(back.view_of(), every.view_of())
+
+        let short = std.bytes.Bytes.new()
+        short.push_byte(255)
+        short.push_byte(0)
+        let fixed = echo<std.bytes.Bytes, std.bytes.Bytes>(conn, "FixedString(4)", short)?
+        let expected: Vec<u8> = [255, 0, 0, 0]
+        assert std.bytes.eq(fixed.view_of(), expected)
+    }
+}
+
+test "a Vec is an Array, with text elements quoted and escaped" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let numbers: Vec<i64> = [3, -1, 9223372036854775807]
+        assert text_of(conn, "SELECT toString({v:Array(Int64)}) AS s", Param.of("v", numbers))? == "[3,-1,9223372036854775807]"
+        let empty: Vec<u8> = []
+        assert text_of(conn, "SELECT toString(length({v:Array(UInt8)})) AS s", Param.of("v", empty))? == "0"
+
+        let words: Vec<str> = ["plain", "it's", "back\\slash", "tab\tand\nnewline", "NUL\x00here", "日本語", "'); DROP TABLE t; --", ""]
+        // hex() shows the bytes of each element without any escaping in the way.
+        let seen = text_of(conn, "SELECT arrayStringConcat(arrayMap(x -> hex(x), {v:Array(String)}), ',') AS s", Param.of("v", words))?
+        let expected = ""
+        for i in 0..words.len() {
+            if i > 0 {
+                expected.push(",")
+            }
+            expected.push(std.enc.hex_str_in(words[i], .Upper))
+        }
+        assert seen == expected
+
+        let holes: Vec<Option<str>> = [.Some("a"), .None, .Some("NULL")]
+        assert text_of(conn, "SELECT toString(arrayMap(x -> isNull(x), {v:Array(Nullable(String))})) AS s", Param.of("v", holes))? == "[0,1,0]"
+
+        let nested: Vec<Vec<u8>> = [[1, 2], [], [3]]
+        assert text_of(conn, "SELECT toString({v:Array(Array(UInt8))}) AS s", Param.of("v", nested))? == "[[1,2],[],[3]]"
+
+        let zero: f64 = 0.0
+        let floats: Vec<f64> = [1.5, zero / zero, 1.0 / zero, -1.0 / zero]
+        assert text_of(conn, "SELECT toString({v:Array(Float64)}) AS s", Param.of("v", floats))? == "[1.5,nan,inf,-inf]"
+        let flags: Vec<bool> = [true, false]
+        assert text_of(conn, "SELECT toString({v:Array(Bool)}) AS s", Param.of("v", flags))? == "[true,false]"
+
+        let amounts: Vec<decimal.Decimal> = [decimal.Decimal.parse_exact("1.50")?, decimal.Decimal.parse_exact("-0.25")?]
+        assert text_of(conn, "SELECT toString(arraySum({v:Array(Decimal(9, 2))})) AS s", Param.of("v", amounts))? == "1.25"
+    }
+}
+
+test "identifiers and ready-made literals pass through as they are" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // An identifier is not unescaped, so its backslash must not be doubled.
+        let table = conn.query_table_with_params("SELECT 1 AS {name:Identifier}", [Param.identifier("name", "odd \\name`")])?
+        assert table.column(0) is .Some(c) && c.name() == "odd \\name`"
+
+        assert text_of(conn, "SELECT toString({v:Tuple(Int32, String)}) AS s", Param.raw("v", "(7, 'x')"))? == "(7,'x')"
+        assert text_of(conn, "SELECT toString({v:Map(String, Int32)}) AS s", Param.raw("v", "{'a': 1, 'b': 2}"))? == "{'a':1,'b':2}"
+        // Types chDB reads from text take a `str`.
+        assert text_of(conn, "SELECT toString({v:Date}) AS s", Param.of("v", "2026-12-29"))? == "2026-12-29"
+        assert text_of(conn, "SELECT toString({v:UUID}) AS s", Param.of("v", "61f0c404-5cb3-11e7-907b-a6006ad3dba0"))? == "61f0c404-5cb3-11e7-907b-a6006ad3dba0"
+        assert text_of(conn, "SELECT toString({v:Enum8('low' = 1, 'high' = 2)}) AS s", Param.of("v", "high"))? == "high"
+    }
+}
+
+test "several parameters, a repeated one, and one that is not used" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let params = [Param.of("a", 40i64), Param.of("b", 2i64), Param.of("unused", "x")]
+        let result = conn.query_with_params("SELECT {a:Int64} + {b:Int64}, {a:Int64} * {b:Int64}", .CSV, params)?
+        defer QueryResult.close(move result)
+        assert result.to_str()? == "42,80\n"
+    }
+}
+
+test "chDB reads a value as the placeholder's type, leniently" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // What `Param.of` documents: the placeholder type has to hold the value.
+        assert echo<i64, i8>(conn, "Int8", 300)? == 44
+        let amount = decimal.Decimal.parse_exact("1234.567")?
+        assert echo<decimal.Decimal, decimal.Decimal>(conn, "Decimal(12, 2)", amount)?.to_str() == "1234.56"
+        // Text where a number is declared is refused: 457 is BAD_QUERY_PARAMETER.
+        let code: i32 = try { let _ = echo<str, i64>(conn, "Int64", "7; DROP TABLE t")?; 0 } catch { e => e.code }
+        assert code == 457
+    }
+}
+
+test "random bytes arrive unchanged, alone and as the elements of an Array" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // Values nobody chose: every byte is as likely as any other, so
+        // quotes, backslashes, NULs and broken UTF-8 turn up in every
+        // position. hex() on the chDB side shows what arrived.
+        let rng = std.rand.seeded(4711)
+        for _round in 0..200 {
+            let items: Vec<std.bytes.Bytes> = Vec.new()
+            let expected = ""
+            for i in 0..rng.below(5) {
+                let item = std.bytes.Bytes.new()
+                for _b in 0..rng.below(12) {
+                    item.push_byte(rng.below(256).to_u8())
+                }
+                if i > 0 {
+                    expected.push(",")
+                }
+                expected.push(std.enc.hex_str_in(item.view_of(), .Upper))
+                items.push(item)
+            }
+            assert text_of(conn, "SELECT arrayStringConcat(arrayMap(x -> hex(x), {v:Array(String)}), ',') AS s", Param.of("v", items))? == expected
+
+            let alone = std.bytes.Bytes.new()
+            for _b in 0..rng.below(40) {
+                alone.push_byte(rng.below(256).to_u8())
+            }
+            assert text_of(conn, "SELECT hex({v:String}) AS s", Param.of("v", alone))? == std.enc.hex_str_in(alone.view_of(), .Upper)
+        }
+    }
+}

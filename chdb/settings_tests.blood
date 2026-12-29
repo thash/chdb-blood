@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests of settings.blood. As in query_tests.blood, nothing here calls
+// chdb.shutdown().
+
+// The message a refused change carries, or "" if it went through.
+priv fn setting_refusal(conn: Connection, name: str, value: str) -> str needs { Sys } {
+    try { conn.set_setting(name, value)?; "" } catch { e => e.message }
+}
+
+test "a setting is changed, read and put back without SQL" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // The default depends on the machine, so it is read, not assumed.
+        let .Some(default_threads) = conn.setting("max_threads")? else {
+            assert false
+            return
+        }
+        conn.set_setting("max_threads", "3")?
+        assert conn.setting("max_threads")? == .Some("3")
+        // SQL sees what was set here.
+        assert conn.query_str("SELECT getSetting('max_threads')", .CSV)? == "3\n"
+        conn.reset_setting("max_threads")?
+        assert conn.setting("max_threads")? == .Some(default_threads)
+
+        // A setting that changes what a query prints.
+        assert conn.query_str("SELECT toDateTime('2026-01-02 03:04:05', 'UTC')", .TSV)? == "2026-01-02 03:04:05\n"
+        conn.set_setting("date_time_output_format", "iso")?
+        assert conn.query_str("SELECT toDateTime('2026-01-02 03:04:05', 'UTC')", .TSV)? == "2026-01-02T03:04:05Z\n"
+
+        // Another connection of the same database keeps its own.
+        let other = db.connect()?
+        defer Connection.close(move other)
+        assert other.setting("date_time_output_format")? == .Some("simple")
+    }
+}
+
+test "a change chDB refuses is an error, and nothing changes" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let before = conn.setting("max_block_size")?
+        assert std.text.contains(setting_refusal(conn, "no_such_setting", "1"), "refused to set the setting `no_such_setting`")
+        assert std.text.contains(setting_refusal(conn, "max_threads", "many"), "refused")
+        // A value the setting's own checks reject.
+        assert std.text.contains(setting_refusal(conn, "max_block_size", "0"), "refused")
+        assert conn.setting("max_block_size")? == before
+        assert conn.setting("no_such_setting")? == .None
+
+        // Mistakes that are caught before chDB is asked.
+        let empty: ErrorKind = try { conn.set_setting("", "1")?; ErrorKind.Query } catch { e => e.kind }
+        assert empty == ErrorKind.Argument
+        let parameter: ErrorKind = try { conn.set_setting("param_x", "1")?; ErrorKind.Query } catch { e => e.kind }
+        assert parameter == ErrorKind.Argument
+        let nul: ErrorKind = try { conn.set_setting("max\x00threads", "1")?; ErrorKind.Query } catch { e => e.kind }
+        assert nul == ErrorKind.Argument
+        // And the mistaken call stored nothing.
+        assert !conn.has_param("x")?
+
+        // While a streaming insert is open, the connection takes no change.
+        let _ = conn.query_bytes("CREATE TABLE t (x UInt8) ENGINE = Memory", .CSV)?
+        let ins = conn.insert_stream("INSERT INTO t", .CSV)?
+        defer InsertStream.close(move ins)
+        assert std.text.contains(setting_refusal(conn, "max_threads", "2"), "refused")
+        let _ = ins.finish()?
+        assert setting_refusal(conn, "max_threads", "2") == ""
+    }
+}
+
+test "a read-only setting cannot be lifted again" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        conn.set_setting("readonly", "1")?
+        let code: i32 = try { let _ = conn.query_bytes("CREATE TABLE t (x UInt8) ENGINE = Memory", .CSV)?; 0 } catch { e => e.code }
+        assert code == 164
+        assert std.text.contains(setting_refusal(conn, "readonly", "0"), "refused")
+        assert conn.setting("readonly")? == .Some("1")
+    }
+}
+
+test "a stored parameter serves every later statement until it is removed" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert !conn.has_param("who")?
+        conn.store_param(Param.of("who", "world"))?
+        assert conn.has_param("who")?
+        assert conn.query_str("SELECT concat('hello ', {who:String})", .TSVRaw)? == "hello world\n"
+        // Every way of running a statement sees it.
+        assert conn.query_table("SELECT {who:String} AS w")?.get<str>(0, 0)? == "world"
+        let stream = conn.query_stream("SELECT {who:String}", .TSVRaw)?
+        defer QueryStream.close(move stream)
+        let chunk = std.bytes.Bytes.new()
+        assert stream.next_into(mut chunk)?
+        assert std.bytes.eq(chunk.view_of(), "world\n")
+
+        // A parameter given to one call wins for that call only.
+        let once = conn.query_with_params("SELECT {who:String}", .TSVRaw, [Param.of("who", "you")])?
+        defer QueryResult.close(move once)
+        assert once.to_str()? == "you\n"
+        assert conn.query_str("SELECT {who:String}", .TSVRaw)? == "world\n"
+
+        // Storing again replaces; several can be stored; types are the placeholders'.
+        conn.store_param(Param.of("who", "everyone"))?
+        conn.store_param(Param.of("n", 41u8))?
+        let ids: Vec<u64> = [1, 2, 3]
+        conn.store_param(Param.of("ids", ids))?
+        assert conn.query_str("SELECT {who:String}, {n:UInt8} + 1, arraySum({ids:Array(UInt64)})", .TSVRaw)? == "everyone\t42\t6\n"
+
+        // Another connection has none of them. 456 is UNKNOWN_QUERY_PARAMETER.
+        let other = db.connect()?
+        defer Connection.close(move other)
+        let missing: i32 = try { let _ = other.query_bytes("SELECT {who:String}", .CSV)?; 0 } catch { e => e.code }
+        assert missing == 456
+
+        conn.remove_param("who")?
+        assert !conn.has_param("who")?
+        let gone: i32 = try { let _ = conn.query_bytes("SELECT {who:String}", .CSV)?; 0 } catch { e => e.code }
+        assert gone == 456
+        // Removing what is not there is not an error.
+        conn.remove_param("who")?
+        conn.remove_param("never_stored")?
+        // The others are untouched.
+        assert conn.query_str("SELECT {n:UInt8}", .TSVRaw)? == "41\n"
+    }
+}
+
+test "a stored value arrives exactly, whatever characters it holds" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // The same escaping as for a parameter of one call: chDB parses the
+        // stored text in the same way.
+        let samples: Vec<str> = ["C:\\temp\\new", "a real\ttab and a\nnewline", "NUL\x00inside", "it's \"quoted\"", "\\N", "日本語 🎉", ""]
+        for s in samples {
+            conn.store_param(Param.of("v", s))?
+            assert conn.query_str("SELECT hex({v:String})", .TSVRaw)? == "${std.enc.hex_str_in(s, .Upper)}\n"
+        }
+        // NULL, for a Nullable placeholder.
+        conn.store_param(Param.null("v"))?
+        assert conn.query_str("SELECT isNull({v:Nullable(String)})", .TSVRaw)? == "1\n"
+
+        let empty: ErrorKind = try { conn.store_param(Param.of("", "x"))?; ErrorKind.Query } catch { e => e.kind }
+        assert empty == ErrorKind.Argument
+    }
+}

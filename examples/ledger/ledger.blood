@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Totals a statement CSV by month and category.
+///
+/// chDB reads the file with its `file()` table function and does the grouping.
+/// Amounts are checked as text, become Decimal inside chDB, arrive as the
+/// scaled integers chDB stores, and are `decimal.Decimal` in Blood. No binary
+/// floating point and no text parsing is involved on the way back, so
+/// 0.10 + 0.20 is exactly 0.30.
+namespace ledger
+
+/// Column layout of a statement file, in ClickHouse's schema syntax.
+pub const SCHEMA: str = "date Date, category String, description String, amount Decimal(12, 2)"
+
+// What `report` reads: the three columns it needs, as text that may be absent.
+//
+// Text, because chDB's CSV reader is forgiving. Given the typed schema above it
+// turns 12.345 into 12.34, files 2026-13-45 under January 1970 and moves
+// 2026-02-30 into March, all without an error; `report` checks the dates and
+// amounts itself instead.
+//
+// Nullable, because a column that the header line does not name is filled in
+// silently. With a nullable type the filler is NULL, which an empty field
+// never is (`input_format_csv_empty_as_default = 0` keeps that as ''), so a
+// missing column can be told apart and refused.
+priv const TEXT_SCHEMA: str = "date Nullable(String), category Nullable(String), amount Nullable(String)"
+
+/// One month and category of a report. Each field reads the result column of
+/// the same name.
+@derive(chdb.Row)
+pub struct Line {
+    month: str
+    category: str
+    count: u64
+    total: decimal.Decimal
+}
+
+/// What `report` found in a statement file.
+pub struct Report {
+    /// Ordered by month, then category.
+    lines: Vec<Line>
+    count: u64
+    total: decimal.Decimal
+}
+
+/// The numbers of a statement are beyond what this program can add up.
+@derive(Show)
+pub struct Unexpected { what: str }
+
+/// Writes `rows` made-up statement lines to `path` as CSV with a header,
+/// replacing the file if it exists. The same `rows` always gives the same file.
+///
+/// Every value is derived from the row number with a hash, so the data is
+/// fictional by construction: dates in the first half of 2026, eight
+/// categories, amounts from 1.00 to 20000.99, and every 37th line a refund
+/// (a negative amount whose description contains a comma and quotes).
+pub fn generate(conn: chdb.Connection, path: str, rows: u64) needs { chdb.Sys } fails { chdb.Error } {
+    let sql = "
+        INSERT INTO FUNCTION file({path:String}, 'CSVWithNames', '${SCHEMA}')
+        SELECT
+            toDate('2026-01-01') + toIntervalDay(cityHash64(number, 1) % 181) AS date,
+            ['食費', '交通費', '住居費', '光熱費', '通信費', '娯楽', '医療', '日用品'][1 + cityHash64(number, 2) % 8] AS category,
+            if(number % 37 = 36,
+               concat('返金, \"', category, '\"'),
+               concat(category, 'の支払い ', toString(number + 1))) AS description,
+            if(number % 37 = 36, -1, 1) * (toDecimal64(100 + cityHash64(number, 3) % 2000000, 2) / 100) AS amount
+        FROM numbers({rows:UInt64})
+        ORDER BY date, number
+        SETTINGS engine_file_truncate_on_insert = 1, output_format_decimal_trailing_zeros = 1"
+    // `path` comes from the command line, so it is bound as a parameter and
+    // never becomes part of the SQL text.
+    let result = conn.query_with_params(sql, .CSV, [chdb.Param.of("path", path), chdb.Param.of("rows", rows)])?
+    chdb.QueryResult.close(move result)
+}
+
+/// Reads the statement at `path` and totals it by month and category.
+pub fn report(conn: chdb.Connection, path: str) -> Report needs { chdb.Sys } fails { chdb.Error, Unexpected } {
+    // Three checks run on every line, each raising a query error if it fails.
+    // The header must have named all three columns. A date must survive a
+    // round trip through chDB's Date32 type (years 1900 to 2299) unchanged,
+    // which rules out other spellings and days that do not exist. An amount
+    // must be plain digits with at most two decimals (`$$` is a literal dollar
+    // sign). The last two let NULL through, so that a missing column is always
+    // reported as such.
+    //
+    // The inner aliases must not reuse a column's name: ClickHouse would then
+    // read `category IS NULL` as a test of the alias, which is never NULL. The
+    // outer aliases are the field names of `Line`.
+    let sql = "
+        SELECT month, label AS category, count() AS count, sum(value) AS total
+        FROM (
+            SELECT
+                substring(assumeNotNull(date), 1, 7) AS month,
+                assumeNotNull(category) AS label,
+                toDecimal64(assumeNotNull(amount), 2) AS value
+            FROM file({path:String}, 'CSVWithNames', '${TEXT_SCHEMA}')
+            WHERE throwIf(date IS NULL OR category IS NULL OR amount IS NULL,
+                          'the header line must name the columns date, category and amount') = 0
+              AND throwIf(date IS NOT NULL AND ifNull(toString(toDate32OrNull(date)) != date, 1),
+                          'the date column must hold real dates written as YYYY-MM-DD') = 0
+              AND throwIf(amount IS NOT NULL AND NOT match(amount, '^-?[0-9]{1,10}([.][0-9]{1,2})?$$'),
+                          'the amount column must hold plain numbers with at most two decimals') = 0
+        )
+        GROUP BY month, label
+        ORDER BY month, label
+        SETTINGS input_format_csv_empty_as_default = 0"
+    // The rows arrive as typed columns and are copied into `Line` values; no
+    // output format, and so no escaping or parsing, lies in between.
+    let lines = conn.query_as_with_params<Line>(sql, [chdb.Param.of("path", path)])?
+    summarize(move lines)?
+}
+
+/// Adds the lines up, in Blood, with exact decimal arithmetic.
+pub fn summarize(move lines: Vec<Line>) -> Report fails { Unexpected } {
+    let count: u64 = 0
+    let total = decimal.Decimal.ZERO
+    for i in 0..lines.len() {
+        count += lines[i].count
+        total = total.checked_add(lines[i].total) ?? { fail Unexpected { what: "the grand total does not fit in a Decimal" } }
+    }
+    Report { lines, count, total }
+}
+
+/// Lays the report out as text: one line per month and category, a subtotal
+/// after each month, and the grand total last. The category comes last on each
+/// line because Japanese text is wider than its character count, which would
+/// break any column to its right.
+pub fn render(r: Report) -> str fails { Unexpected } {
+    let out = ""
+    out.push("month     count           total  category\n")
+    let month = ""
+    let month_count: u64 = 0
+    let month_total = decimal.Decimal.ZERO
+    for line in r.lines {
+        if line.month != month {
+            if month != "" {
+                out.push(row(month, month_count, month_total, "(subtotal)"))
+            }
+            month = line.month.clone()
+            month_count = 0
+            month_total = decimal.Decimal.ZERO
+        }
+        month_count += line.count
+        month_total = month_total.checked_add(line.total) ?? { fail Unexpected { what: "a subtotal does not fit in a Decimal" } }
+        out.push(row(line.month, line.count, line.total, one_line(line.category)))
+    }
+    if month != "" {
+        out.push(row(month, month_count, month_total, "(subtotal)"))
+    }
+    out.push(row("total  ", r.count, r.total, ""))
+    out
+}
+
+priv fn row(month: str, count: u64, total: decimal.Decimal, label: str) -> str {
+    let out = month.clone()
+    out.push(pad_left("$count", 8))
+    out.push(pad_left(money(total), 16))
+    if label != "" {
+        out.push("  ")
+        out.push(label)
+    }
+    out.push("\n")
+    out
+}
+
+// Spells out the characters that would break the table: a category is shown
+// on one line whatever it contains.
+priv fn one_line(s: str) -> str {
+    let out = std.text.replace(s, "\\", "\\\\")
+    out = std.text.replace(out, "\t", "\\t")
+    out = std.text.replace(out, "\n", "\\n")
+    std.text.replace(out, "\r", "\\r")
+}
+
+/// Formats an amount with exactly two decimals, as "0.00" or "-1280.50".
+pub fn money(x: decimal.Decimal) -> str {
+    // Statement amounts have at most two decimals, so this never rounds; a
+    // value that cannot be shown that way is printed as it is.
+    (x.rescale_exact(2) ?? x).to_str()
+}
+
+// Right-aligns ASCII text in a column of `width` characters.
+priv fn pad_left(s: str, width: u64) -> str {
+    let n = std.text.len(s)
+    let out = if n < width { std.text.repeat(" ", width - n) } else { "" }
+    out.push(s)
+    out
+}

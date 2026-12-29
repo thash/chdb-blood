@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace udf_tests
+
+// A registered function lives as long as its process, and nothing promises
+// that a test has a process to itself. So every test registers under names
+// of its own, and drops a function only where it goes on to use the name
+// again.
+
+// The result of `sql` as text, or the error it ended with as "error N: ...",
+// so that a failed comparison shows what chDB said and not only that
+// something failed.
+priv fn shown(conn: chdb.Connection, sql: str, format: chdb.Format) -> str needs { chdb.Sys } {
+    try { conn.query_str(sql, format)? } catch {
+        chdb.Error { code, message, .. } => "error $code: $message"
+        std.Malformed { .. } => "error: the result is not UTF-8"
+    }
+}
+
+// Registers `render` for one argument of `type_name` and returns what it
+// says about `expr`, evaluated over three rows of `numbers`.
+priv fn rendered(conn: chdb.Connection, type_name: str, expr: str) -> str needs { chdb.Sys, Entry } fails { chdb.Error } {
+    conn.create_scalar_function("render_it", chdb.ScalarFunction.new([type_name.clone()], "String"), Entry.render())?
+    let text = shown(conn, "SELECT render_it($expr) FROM numbers(3)", .TSVRaw)
+    conn.drop_scalar_function("render_it")?
+    text
+}
+
+// Registers `produce` with selector `which` and return type `return_type`,
+// and returns `SELECT f(n)` for n = 0, 1, 2 in `format`.
+priv fn produced(conn: chdb.Connection, which: u64, return_type: str, format: chdb.Format) -> str needs { chdb.Sys, Entry } fails { chdb.Error } {
+    conn.create_scalar_function("produce_it", chdb.ScalarFunction.new(["Int64"], return_type).with_user_data(which), Entry.produce())?
+    let text = shown(conn, "SELECT produce_it(toInt64(number)) FROM numbers(3)", format)
+    conn.drop_scalar_function("produce_it")?
+    text
+}
+
+test "a Blood function is called from SQL" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        conn.create_scalar_function("blood_double", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?
+        assert conn.query_str("SELECT blood_double(toInt64(number)) FROM numbers(4)", .CSV)? == "0\n2\n4\n6\n"
+        // In an expression, in WHERE, and on a table.
+        assert conn.query_str("SELECT sum(blood_double(toInt64(number)) + 1) FROM numbers(1000) WHERE blood_double(toInt64(number)) % 4 = 0", .CSV)? == "499500\n"
+        // An Int32 converts to the declared Int64 without loss; a UInt64 does not (43 is ILLEGAL_TYPE_OF_ARGUMENT).
+        assert conn.query_str("SELECT blood_double(toInt32(21))", .CSV)? == "42\n"
+        let code: i32 = try { let _ = conn.query_bytes("SELECT blood_double(number) FROM numbers(1)", .CSV)?; 0 } catch { e => e.code }
+        assert code == 43
+
+        // Every connection of the process sees it, also one opened later.
+        let other = db.connect()?
+        defer chdb.Connection.close(move other)
+        assert other.query_str("SELECT blood_double(toInt64(5))", .CSV)? == "10\n"
+
+        conn.drop_scalar_function("blood_double")?
+        // 46 is UNKNOWN_FUNCTION.
+        let gone: i32 = try { let _ = conn.query_bytes("SELECT blood_double(toInt64(1))", .CSV)?; 0 } catch { e => e.code }
+        assert gone == 46
+    }
+}
+
+test "arguments of every type arrive as the values they are" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // (declared type, SQL expression over `number`, what Blood reads for 0, 1, 2)
+        let cases: Vec<(str, str, str)> = [
+            ("Int8", "toInt8(toInt64(number) - 1)", "Int8: -1\nInt8: 0\nInt8: 1\n"),
+            ("Int16", "toInt16(toInt64(number) * -1000)", "Int16: 0\nInt16: -1000\nInt16: -2000\n"),
+            ("Int32", "toInt32(toInt64(number) - 2147483648)", "Int32: -2147483648\nInt32: -2147483647\nInt32: -2147483646\n"),
+            ("Int64", "toInt64(number) - 9223372036854775807", "Int64: -9223372036854775807\nInt64: -9223372036854775806\nInt64: -9223372036854775805\n"),
+            ("UInt8", "toUInt8(255 - number)", "UInt8: 255\nUInt8: 254\nUInt8: 253\n"),
+            ("UInt16", "toUInt16(65535 - number)", "UInt16: 65535\nUInt16: 65534\nUInt16: 65533\n"),
+            ("UInt32", "toUInt32(4294967295 - number)", "UInt32: 4294967295\nUInt32: 4294967294\nUInt32: 4294967293\n"),
+            ("UInt64", "bitNot(number)", "UInt64: 18446744073709551615\nUInt64: 18446744073709551614\nUInt64: 18446744073709551613\n"),
+            ("Float32", "toFloat32(number / 4)", "Float32: 0.0\nFloat32: 0.25\nFloat32: 0.5\n"),
+            ("Float64", "number / 8", "Float64: 0.0\nFloat64: 0.125\nFloat64: 0.25\n"),
+            // A Bool arrives as the UInt8 it is stored as.
+            ("Bool", "number % 2 = 0", "UInt8: 1\nUInt8: 0\nUInt8: 1\n"),
+            ("String", "concat('行', toString(number), ' \"q\"')", "String: '行0 \"q\"'\nString: '行1 \"q\"'\nString: '行2 \"q\"'\n"),
+            ("String", "repeat('x', number)", "String: ''\nString: 'x'\nString: 'xx'\n"),
+            ("FixedString(3)", "toFixedString(concat('a', toString(number)), 3)", "FixedString(3): x'613000'\nFixedString(3): x'613100'\nFixedString(3): x'613200'\n"),
+            ("LowCardinality(String)", "toLowCardinality(toString(number))", "String: '0'\nString: '1'\nString: '2'\n"),
+            ("Date", "toDate('2026-12-30') + number", "Date32: 2026-12-30\nDate32: 2026-12-31\nDate32: 2027-01-01\n"),
+            ("Date32", "toDate32('1900-01-01') + number", "Date32: 1900-01-01\nDate32: 1900-01-02\nDate32: 1900-01-03\n"),
+            ("DateTime('UTC')", "toDateTime('2026-12-29 23:59:59', 'UTC') + number", "DateTime64(0): 1798588799000000000ns\nDateTime64(0): 1798588800000000000ns\nDateTime64(0): 1798588801000000000ns\n"),
+            ("DateTime64(3, 'Asia/Tokyo')", "toDateTime64('2026-12-30 08:59:59.123', 3, 'Asia/Tokyo') + number", "DateTime64(3): 1798588799123000000ns\nDateTime64(3): 1798588800123000000ns\nDateTime64(3): 1798588801123000000ns\n"),
+            ("DateTime64(9, 'UTC')", "toDateTime64('1969-12-31 23:59:58.5', 9, 'UTC') + number", "DateTime64(9): -1500000000ns\nDateTime64(9): -500000000ns\nDateTime64(9): 500000000ns\n"),
+            ("Decimal(12, 2)", "toDecimal64(number, 2) - toDecimal64('1.25', 2)", "Decimal(18, 2): -1.25\nDecimal(18, 2): -0.25\nDecimal(18, 2): 0.75\n"),
+            ("Decimal(38, 4)", "toDecimal128(number, 4) * 1000000", "Decimal(38, 4): 0.0000\nDecimal(38, 4): 1000000.0000\nDecimal(38, 4): 2000000.0000\n"),
+            ("UUID", "toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')", "FixedString(16): x'61f0c4045cb311e7907ba6006ad3dba0'\nFixedString(16): x'61f0c4045cb311e7907ba6006ad3dba0'\nFixedString(16): x'61f0c4045cb311e7907ba6006ad3dba0'\n"),
+            ("IPv4", "toIPv4('10.0.0.1')", "UInt32: 167772161\nUInt32: 167772161\nUInt32: 167772161\n"),
+            // Enum and the wide integers arrive as their text.
+            ("Enum8('low' = 1, 'high' = 2)", "CAST(if(number = 1, 'high', 'low'), 'Enum8(\\'low\\' = 1, \\'high\\' = 2)')", "String: 'low'\nString: 'high'\nString: 'low'\n"),
+            ("Int128", "toInt128(number) - toInt128('170141183460469231731687303715884105727')", "String: '-170141183460469231731687303715884105727'\nString: '-170141183460469231731687303715884105726'\nString: '-170141183460469231731687303715884105725'\n"),
+            ("Array(Int64)", "range(toInt64(number))", "Array(Int64): []\nArray(Int64): [0]\nArray(Int64): [0, 1]\n"),
+            ("Array(String)", "arrayMap(x -> concat('s', toString(x)), range(number))", "Array(String): []\nArray(String): ['s0']\nArray(String): ['s0', 's1']\n"),
+            ("Array(Nullable(Int32))", "[NULL, toInt32(number)]", "Array(Int32): [NULL, 0]\nArray(Int32): [NULL, 1]\nArray(Int32): [NULL, 2]\n"),
+            ("Array(Array(UInt8))", "[[toUInt8(number)], []]", "Array(Array(UInt8)): [[0], []]\nArray(Array(UInt8)): [[1], []]\nArray(Array(UInt8)): [[2], []]\n"),
+            ("Tuple(Int64, String)", "(toInt64(number), toString(number))", "Tuple(Int64, String): (0, '0')\nTuple(Int64, String): (1, '1')\nTuple(Int64, String): (2, '2')\n"),
+            ("Map(String, Int64)", "map('k', toInt64(number), 'j', toInt64(7))", "Map: [('k', 0), ('j', 7)]\nMap: [('k', 1), ('j', 7)]\nMap: [('k', 2), ('j', 7)]\n"),
+            ("Array(Tuple(UInt8, String))", "[(toUInt8(number), 'a'), (toUInt8(9), 'b')]", "Array(Tuple(UInt8, String)): [(0, 'a'), (9, 'b')]\nArray(Tuple(UInt8, String)): [(1, 'a'), (9, 'b')]\nArray(Tuple(UInt8, String)): [(2, 'a'), (9, 'b')]\n"),
+        ]
+        // All cases are run and the differences reported together, so one
+        // failure does not hide the rest.
+        let report = ""
+        for case in cases {
+            let got = rendered(conn, case.0, case.1)?
+            if got != case.2 {
+                report.push("${case.0} from ${case.1}\n  got:  ${got}\n  want: ${case.2}\n")
+            }
+        }
+        assert report == ""
+    }
+}
+
+test "several arguments, none, and constants" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        conn.create_scalar_function("three", chdb.ScalarFunction.new(["Int64", "String", "Array(Float64)"], "String"), Entry.render())?
+        assert shown(conn, "SELECT three(toInt64(number), toString(number * 2), [number / 2]) FROM numbers(2)", .TSVRaw)
+            == "Int64: 0 | String: '0' | Array(Float64): [0.0]\nInt64: 1 | String: '2' | Array(Float64): [0.5]\n"
+
+        // Without arguments the function still gets rows to answer for.
+        let no_arguments: Vec<str> = []
+        conn.create_scalar_function("no_args", chdb.ScalarFunction.new(no_arguments, "String"), Entry.render())?
+        assert shown(conn, "SELECT no_args() FROM numbers(3)", .TSVRaw) == "\n\n\n"
+
+        // With constant arguments chDB calls the function once and repeats the answer.
+        assert shown(conn, "SELECT three(toInt64(7), 'c', [1.5]) FROM numbers(3)", .TSVRaw)
+            == "Int64: 7 | String: 'c' | Array(Float64): [1.5]\nInt64: 7 | String: 'c' | Array(Float64): [1.5]\nInt64: 7 | String: 'c' | Array(Float64): [1.5]\n"
+    }
+}
+
+test "NULL arguments skip the function unless it asks for them" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let sql = "SELECT null_f(if(number = 1, NULL, toInt64(number))) FROM numbers(3)"
+        // By default the row with the NULL is answered with NULL by chDB itself.
+        conn.create_scalar_function("null_f", chdb.ScalarFunction.new(["Int64"], "String"), Entry.render())?
+        assert conn.query_str(sql, .TSV)? == "Int64: 0\n\\N\nInt64: 2\n"
+        conn.drop_scalar_function("null_f")?
+
+        // Asked for, the NULL reaches Blood.
+        conn.create_scalar_function("null_f", chdb.ScalarFunction.new(["Nullable(Int64)"], "String").with_null_arguments(true), Entry.render())?
+        assert conn.query_str(sql, .TSV)? == "Int64: 0\nInt64: NULL\nInt64: 2\n"
+        assert conn.query_str("SELECT null_f(if(number = 2, NULL, toInt64(number))) FROM numbers(3)", .TSV)? == "Int64: 0\nInt64: 1\nInt64: NULL\n"
+        // A value that cannot be NULL is fine for a Nullable argument.
+        assert conn.query_str("SELECT null_f(toInt64(number)) FROM numbers(2)", .TSV)? == "Int64: 0\nInt64: 1\n"
+
+        // The same for the other kinds of column, more rows than fit one byte of the NULL bitmap.
+        conn.create_scalar_function("null_g", chdb.ScalarFunction.new(["Nullable(String)", "Nullable(Date)", "Nullable(Decimal(9, 2))", "Nullable(Float64)"], "String").with_null_arguments(true), Entry.render())?
+        assert shown(conn, "SELECT null_g(if(number % 3 = 0, NULL, toString(number)), if(number % 3 = 1, NULL, toDate('2026-01-01') + number), if(number % 3 = 2, NULL, toDecimal32(number, 2)), if(number % 4 = 0, NULL, number / 2)) FROM numbers(10)", .TSVRaw)
+            == "String: NULL | Date32: 2026-01-01 | Decimal(9, 2): 0.00 | Float64: NULL\nString: '1' | Date32: NULL | Decimal(9, 2): 1.00 | Float64: 0.5\nString: '2' | Date32: 2026-01-03 | Decimal(9, 2): NULL | Float64: 1.0\nString: NULL | Date32: 2026-01-04 | Decimal(9, 2): 3.00 | Float64: 1.5\nString: '4' | Date32: NULL | Decimal(9, 2): 4.00 | Float64: NULL\nString: '5' | Date32: 2026-01-06 | Decimal(9, 2): NULL | Float64: 2.5\nString: NULL | Date32: 2026-01-07 | Decimal(9, 2): 6.00 | Float64: 3.0\nString: '7' | Date32: NULL | Decimal(9, 2): 7.00 | Float64: 3.5\nString: '8' | Date32: 2026-01-09 | Decimal(9, 2): NULL | Float64: NULL\nString: NULL | Date32: 2026-01-10 | Decimal(9, 2): 9.00 | Float64: 4.5\n"
+    }
+}
+
+test "text that is not UTF-8 arrives when the function takes bytes" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let sql = "SELECT bytes_f(unhex('FF00FE')) FROM numbers(1)"
+        conn.create_scalar_function("bytes_f", chdb.ScalarFunction.new(["String"], "String"), Entry.render())?
+        // By default chDB refuses to pass it on.
+        let refused: i32 = try { let _ = conn.query_bytes(sql, .TSV)?; 0 } catch { e => e.code }
+        assert refused != 0
+        conn.drop_scalar_function("bytes_f")?
+
+        conn.create_scalar_function("bytes_f", chdb.ScalarFunction.new(["String"], "String").with_binary_strings(true), Entry.render())?
+        assert conn.query_str(sql, .TSVRaw)? == "String (as bytes): x'ff00fe'\n"
+        assert conn.query_str("SELECT bytes_f('日本語')", .TSVRaw)? == "String (as bytes): '日本語'\n"
+    }
+}
+
+test "results of every Blood type reach SQL" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        assert produced(conn, 1, "Int8", .CSV)? == "0\n1\n2\n"
+        assert produced(conn, 2, "Int16", .CSV)? == "0\n1\n2\n"
+        assert produced(conn, 3, "Int32", .CSV)? == "0\n1\n2\n"
+        assert produced(conn, 4, "Int64", .CSV)? == "-9223372036854775807\n-9223372036854775806\n-9223372036854775805\n"
+        assert produced(conn, 5, "UInt8", .CSV)? == "0\n1\n2\n"
+        assert produced(conn, 6, "UInt16", .CSV)? == "0\n1\n2\n"
+        assert produced(conn, 7, "UInt32", .CSV)? == "0\n1\n2\n"
+        assert produced(conn, 8, "UInt64", .CSV)? == "18446744073709551615\n18446744073709551614\n18446744073709551613\n"
+        assert produced(conn, 9, "Float32", .CSV)? == "0\n0.25\n0.5\n"
+        assert produced(conn, 10, "Float64", .CSV)? == "0\n0.125\n0.25\n"
+        assert produced(conn, 11, "Bool", .CSV)? == "true\nfalse\ntrue\n"
+        assert produced(conn, 12, "String", .TSVRaw)? == "行 0 \"quoted\"\ttab\n行 1 \"quoted\"\ttab\n行 2 \"quoted\"\ttab\n"
+        assert produced(conn, 14, "Decimal(12, 2)", .CSV)? == "-0.01\n1.24\n2.49\n"
+        assert produced(conn, 15, "Date", .CSV)? == "\"2026-01-01\"\n\"2026-01-02\"\n\"2026-01-03\"\n"
+        assert produced(conn, 16, "DateTime64(9, 'UTC')", .CSV)? == "\"2026-12-29 23:59:59.123456789\"\n\"2026-12-29 23:59:59.123456790\"\n\"2026-12-29 23:59:59.123456791\"\n"
+        assert produced(conn, 17, "Nullable(Int64)", .TSV)? == "0\n\\N\n2\n"
+        assert produced(conn, 18, "Nullable(String)", .TSV)? == "\\N\ns1\ns2\n"
+        // Text converted to the declared type, as CAST does.
+        assert produced(conn, 19, "Array(Int64)", .CSV)? == "\"[0,1]\"\n\"[1,2]\"\n\"[2,3]\"\n"
+        assert produced(conn, 22, "Nullable(Float64)", .TSV)? == "\\N\n\\N\n\\N\n"
+        // What a narrower declared type does with a value that does not fit:
+        // an error, not a wrapped number.
+        assert std.text.starts_with(produced(conn, 8, "UInt8", .CSV)?, "error ")
+    }
+}
+
+test "a result that is not UTF-8 is returned byte for byte" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        conn.create_scalar_function("raw", chdb.ScalarFunction.new(["Int64"], "String").with_user_data(13), Entry.produce())?
+        assert conn.query_str("SELECT hex(raw(toInt64(number))) FROM numbers(3)", .TSV)? == "FF0000\nFF0001\nFF0002\n"
+    }
+}
+
+test "a failure in the function fails the query with its message" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // 754 is UDF_EXECUTION_FAILED; the text after it is the function's own.
+        let gave_up = produced(conn, 21, "Int64", .CSV)?
+        assert std.text.starts_with(gave_up, "error 754: ")
+        assert std.text.contains(gave_up, "the function gave up on 3 rows: 理由 \"quoted\"")
+
+        // One value too few is caught before chDB sees the result.
+        let short = produced(conn, 20, "Int64", .CSV)?
+        assert std.text.starts_with(short, "error 754: ")
+        assert std.text.contains(short, "returned 2 values for 3 rows")
+
+        // A cell read as the wrong type is a failure like any other.
+        conn.create_scalar_function("wrong", chdb.ScalarFunction.new(["String"], "Int64"), Entry.double())?
+        assert std.text.contains(shown(conn, "SELECT wrong('text')", .CSV), "column `c0` is String, which cannot be read as i64")
+
+        // The connection is fine after all three.
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+test "registration is refused for a taken name, an unknown type and a missing function" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        conn.create_scalar_function("mine", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?
+        // 609 is FUNCTION_ALREADY_EXISTS, 50 is UNKNOWN_TYPE, 46 is UNKNOWN_FUNCTION.
+        let again: i32 = try { conn.create_scalar_function("mine", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?; 0 } catch { e => e.code }
+        assert again == 609
+        // The names of chDB's own functions are taken as well, aggregate ones included.
+        let builtin: i32 = try { conn.create_scalar_function("length", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?; 0 } catch { e => e.code }
+        assert builtin == 609
+        let aggregate: i32 = try { conn.create_scalar_function("nothing", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?; 0 } catch { e => e.code }
+        assert aggregate == 609
+        let bad_type: i32 = try { conn.create_scalar_function("other", chdb.ScalarFunction.new(["NoSuchType"], "Int64"), Entry.double())?; 0 } catch { e => e.code }
+        assert bad_type == 50
+        let bad_return: i32 = try { conn.create_scalar_function("other", chdb.ScalarFunction.new(["Int64"], "NoSuchType"), Entry.double())?; 0 } catch { e => e.code }
+        assert bad_return == 50
+        let not_there: i32 = try { conn.drop_scalar_function("never_registered")?; 0 } catch { e => e.code }
+        assert not_there == 46
+        // chDB's own functions cannot be dropped this way.
+        let not_ours: i32 = try { conn.drop_scalar_function("length")?; 0 } catch { e => e.code }
+        assert not_ours != 0
+        assert conn.query_str("SELECT length('abc')", .CSV)? == "3\n"
+        let nul: chdb.ErrorKind = try { conn.create_scalar_function("a\x00b", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?; chdb.ErrorKind.Query } catch { e => e.kind }
+        assert nul == chdb.ErrorKind.Argument
+        // The first registration is untouched by the refusals.
+        assert conn.query_str("SELECT mine(toInt64(4))", .CSV)? == "8\n"
+    }
+}
+
+test "the function is called for many blocks, on several threads" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect_with(chdb.ConnectOptions.default().with_setting("max_threads", "4"))?
+        defer chdb.Connection.close(move conn)
+
+        conn.create_scalar_function("twice", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?
+        conn.create_scalar_function("show", chdb.ScalarFunction.new(["Int64", "String"], "String"), Entry.render())?
+        // Two million rows in parallel streams: each value has to come back as
+        // its own double, whichever thread and block it was in.
+        assert conn.query_str("SELECT count(), sum(twice(toInt64(number))), countIf(twice(toInt64(number)) != toInt64(number) * 2) FROM numbers_mt(2000000)", .CSV)?
+            == "2000000,3999998000000,0\n"
+        assert conn.query_str("SELECT countIf(show(toInt64(number), toString(number)) != concat('Int64: ', toString(number), ' | String: \\'', toString(number), '\\'')) FROM numbers_mt(500000)", .CSV)?
+            == "0\n"
+    }
+}
+
+test "a volatile function is asked for every row, a stable one once for constant arguments" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // Selector 23 answers with the number of rows the call covered, which
+        // shows how chDB called it: for a constant argument, a stable function
+        // is computed once, as one row, and the answer repeated; a volatile
+        // one gets the whole block of rows.
+        conn.create_scalar_function("stable", chdb.ScalarFunction.new(["Int64"], "UInt64").with_user_data(23), Entry.produce())?
+        conn.create_scalar_function("changing", chdb.ScalarFunction.new(["Int64"], "UInt64").with_user_data(23).with_volatile(true), Entry.produce())?
+        assert shown(conn, "SELECT stable(toInt64(7)) FROM numbers(3)", .CSV) == "1\n1\n1\n"
+        assert shown(conn, "SELECT changing(toInt64(7)) FROM numbers(3)", .CSV) == "3\n3\n3\n"
+        // With an argument that differs from row to row, both get the block.
+        assert shown(conn, "SELECT stable(toInt64(number)) FROM numbers(3)", .CSV) == "3\n3\n3\n"
+    }
+}
+
+test "a query without rows does not need an answer" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        conn.create_scalar_function("none_twice", chdb.ScalarFunction.new(["Int64"], "Int64"), Entry.double())?
+        conn.create_scalar_function("none_show", chdb.ScalarFunction.new(["Array(String)"], "String"), Entry.render())?
+        assert shown(conn, "SELECT none_twice(toInt64(number)) FROM numbers(0)", .CSV) == ""
+        assert shown(conn, "SELECT none_twice(toInt64(number)) FROM numbers(10) WHERE number > 100", .CSV) == ""
+        assert shown(conn, "SELECT none_show([toString(number)]) FROM numbers(0)", .CSV) == ""
+        assert shown(conn, "SELECT count(), sum(none_twice(toInt64(number))) FROM numbers(0)", .CSV) == "0,0\n"
+        // The column's type is known without calling the function.
+        assert shown(conn, "SELECT toTypeName(none_twice(toInt64(number))), toTypeName(none_show(['a'])) FROM numbers(1)", .CSV) == "\"Int64\",\"String\"\n"
+    }
+}
+
+test "a result whose bytes are not what its type says is refused, not read" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // Selectors 24 and 25 return types that implement
+        // `chdb.ToColumnValue` dishonestly: chDB would read 8 bytes a row
+        // where there is 1, or 1 where there are 3.
+        assert std.text.contains(produced(conn, 24, "Int64", .CSV)?, "do not have the layout of the kind")
+        assert std.text.contains(produced(conn, 25, "UInt8", .CSV)?, "do not have the layout of the kind")
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+// One of the types whose text form is unambiguous. Left out: floats (Blood
+// and ClickHouse print them differently), Bool (it arrives as a UInt8), and
+// the types whose random values fall outside what the Blood type holds.
+priv fn random_scalar(mut rng: std.rand.Rng) -> str {
+    let names = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "String", "Date", "DateTime('UTC')", "Decimal(9, 2)", "Decimal(18, 4)"]
+    names[rng.below(names.len())].clone()
+}
+
+// A random type, nested at most `depth` levels.
+priv fn random_type(mut rng: std.rand.Rng, depth: u64) -> str {
+    let pick = if depth == 0 { rng.below(3) } else { rng.below(8) }
+    if pick == 0 {
+        return random_scalar(mut rng)
+    }
+    if pick == 1 {
+        return "Nullable(${random_scalar(mut rng)})"
+    }
+    if pick == 2 {
+        return "LowCardinality(String)"
+    }
+    if pick <= 5 {
+        return "Array(${random_type(mut rng, depth - 1)})"
+    }
+    if pick == 6 {
+        let out = "Tuple("
+        for i in 0..(1 + rng.below(3)) {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push(random_type(mut rng, depth - 1))
+        }
+        out.push(")")
+        return out
+    }
+    let key = if rng.below(2) == 0 { "String" } else { "Int32" }
+    "Map($key, ${random_type(mut rng, depth - 1)})"
+}
+
+test "random nested arguments arrive as the values chDB itself prints" {
+    provide { chdb.Sys, chdb.udf.Callbacks, Entry } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // For a random type, chDB makes random values and passes each one to
+        // `as_text`, a Blood function that writes its argument the way
+        // `toString` does. Rows where the two texts differ are rows where
+        // Blood read the Arrow arrays wrongly. Blocks of 300 rows, so that
+        // the function is called many times for each type.
+        let rng = std.rand.seeded(20261230)
+        for round in 0..80 {
+            let type_name = random_type(mut rng, 3)
+            // chDB hands a LowCardinality value over as a plain one and then
+            // wants the declared type to say so: with chDB 26.12.0 a function
+            // declared with `Array(LowCardinality(String))` matches no
+            // argument at all. So the column is LowCardinality where the
+            // random type says so, and the declaration is not.
+            let declared = std.text.replace(type_name, "LowCardinality(String)", "String")
+            conn.create_scalar_function("as_text", chdb.ScalarFunction.new([declared], "String").with_null_arguments(true).with_binary_strings(true), Entry.as_text())?
+            // The first row where the two differ, or the error the query ended with.
+            let differing = try {
+                let found = conn.query_with_params(
+                    "SELECT 'Blood read ' || as_text(c) || ' where chDB has ' || ifNull(toString(c), 'NULL') FROM (SELECT * FROM generateRandom({structure:String}, {seed:UInt64}, 6, 3) LIMIT 2000) WHERE as_text(c) != ifNull(toString(c), 'NULL') LIMIT 1 SETTINGS max_block_size = 300",
+                    .TSVRaw,
+                    [chdb.Param.of("structure", "c $type_name"), chdb.Param.of("seed", round + 1)])?
+                defer chdb.QueryResult.close(move found)
+                std.text.from_utf8_lossy(found.to_bytes().view_of())
+            } catch { e => "error ${e.code}: ${e.message}" }
+            conn.drop_scalar_function("as_text")?
+            if !differing.is_empty() {
+                // Shown with the type, which is what it takes to run it again.
+                assert "$type_name (seed ${round + 1}): $differing" == ""
+            }
+        }
+    }
+}

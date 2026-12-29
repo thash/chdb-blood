@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// A column of Blood values, packed the way chDB takes columns from a host.
+///
+/// Two things in this package hand values to chDB as a column and not as
+/// text: the result of a scalar function (scalar_result.blood) and the
+/// columns of a host table (host.blood). Both are built from `ColumnValues`,
+/// so that a Blood type is taught once how it becomes a column.
+///
+/// ```blood
+/// let doubled: Vec<i64> = ...
+/// chdb.ColumnValues.of(doubled)
+/// ```
+namespace chdb
+
+/// What the values of a column are, which decides how many bytes each takes
+/// and what chDB is told they are.
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Int8
+    Int16
+    Int32
+    Int64
+    UInt8
+    UInt16
+    UInt32
+    UInt64
+    Float32
+    Float64
+    /// One byte, 0 or 1.
+    Bool
+    /// UTF-8 text.
+    Text
+    /// Bytes that need not be text; a String for ClickHouse all the same.
+    Bytes
+    /// A decimal number, sent as its text, which chDB converts exactly to
+    /// the Decimal type that is declared for the column.
+    Decimal
+    /// Days since 1970-01-01 in 32 signed bits.
+    Date
+    /// Nanoseconds since 1970-01-01 00:00:00 UTC in 64 signed bits.
+    Timestamp
+}
+
+/// The values of one column, in row order.
+pub struct ColumnValues {
+    priv kind: ValueKind
+    // Whether the Blood type can say NULL (an `Option`), whether or not any
+    // of these values does.
+    priv nullable: bool
+    priv rows: u64
+    priv null_count: u64
+    // One bit per row, 1 for a value; empty while no row is NULL.
+    priv validity: std.bytes.Bytes
+    // For text and bytes: `rows + 1` 32-bit positions in `data`.
+    priv offsets: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+}
+
+/// The column with one value per row, in row order. `T` is an integer, a
+/// float, `bool`, `str`, `std.bytes.Bytes`, `decimal.Decimal`,
+/// `std.time.Date`, `std.time.Timestamp`, or an `Option` of one of these,
+/// where `.None` is NULL.
+pub fn ColumnValues.of<T: ToColumnValue>(values: [T]) -> ColumnValues {
+    let kind = T.kind()
+    let with_offsets = bytes_per_value(kind) == 0
+    let r = ColumnValues {
+        kind,
+        nullable: T.nullable(),
+        rows: 0,
+        null_count: 0,
+        validity: std.bytes.Bytes.new(),
+        offsets: std.bytes.Bytes.new(),
+        data: std.bytes.Bytes.new(),
+    }
+    if with_offsets {
+        r.offsets.push_u32_le(0)
+    }
+    for i in 0..values.len() {
+        let present = T.append(values[i], mut r)
+        if with_offsets {
+            // 32-bit offsets, which Arrow reads as signed: a column of text
+            // may hold 2 GiB at most. `check_buffers` refuses more.
+            r.offsets.push_u32_le((r.data.len() & 4294967295).to_u32())
+        }
+        if !present {
+            if r.null_count == 0 {
+                // The first NULL: mark every row so far as a value.
+                r.validity.resize((values.len() + 7) / 8, 0)
+                for done in 0..i {
+                    r.validity.set(done / 8, r.validity.view_of()[done / 8] | (1u8 << (done % 8).to_u8()))
+                }
+            }
+            r.null_count += 1
+        } else if r.null_count > 0 {
+            r.validity.set(i / 8, r.validity.view_of()[i / 8] | (1u8 << (i % 8).to_u8()))
+        }
+        r.rows += 1
+    }
+    r
+}
+
+/// Number of rows.
+pub fn ColumnValues.len(r: ColumnValues) -> u64 { r.rows }
+
+/// What the values are.
+pub fn ColumnValues.kind(r: ColumnValues) -> ValueKind { r.kind }
+
+/// A Blood type whose values can make up a column.
+///
+/// A type of your own implements this by naming the kind it is stored as
+/// and passing each value on to the implementation of that kind's Blood
+/// type. What an implementation appends is checked against the kind it
+/// names before chDB reads it, so a mistake here is an error, not memory
+/// read out of bounds.
+pub trait ToColumnValue {
+    /// What the values are stored as.
+    fn kind() -> ValueKind
+    /// Whether the type can say NULL.
+    fn nullable() -> bool
+    /// Appends the value, or what stands in for a NULL, and returns whether
+    /// it is a value.
+    fn append(v: Self, mut r: ColumnValues) -> bool
+    /// Appends what stands in for a NULL.
+    fn append_null(mut r: ColumnValues)
+}
+
+impl ToColumnValue for i8 {
+    fn kind() -> ValueKind { .Int8 }
+    fn nullable() -> bool { false }
+    fn append(v: i8, mut r: ColumnValues) -> bool { r.data.push_byte((v.to_i64().cast_unsigned() & 255).to_u8()); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_byte(0) }
+}
+
+impl ToColumnValue for i16 {
+    fn kind() -> ValueKind { .Int16 }
+    fn nullable() -> bool { false }
+    fn append(v: i16, mut r: ColumnValues) -> bool { r.data.push_u16_le((v.to_i64().cast_unsigned() & 65535).to_u16()); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u16_le(0) }
+}
+
+impl ToColumnValue for i32 {
+    fn kind() -> ValueKind { .Int32 }
+    fn nullable() -> bool { false }
+    fn append(v: i32, mut r: ColumnValues) -> bool { r.data.push_u32_le((v.to_i64().cast_unsigned() & 4294967295).to_u32()); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u32_le(0) }
+}
+
+impl ToColumnValue for i64 {
+    fn kind() -> ValueKind { .Int64 }
+    fn nullable() -> bool { false }
+    fn append(v: i64, mut r: ColumnValues) -> bool { r.data.push_u64_le(v.cast_unsigned()); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u64_le(0) }
+}
+
+impl ToColumnValue for u8 {
+    fn kind() -> ValueKind { .UInt8 }
+    fn nullable() -> bool { false }
+    fn append(v: u8, mut r: ColumnValues) -> bool { r.data.push_byte(v); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_byte(0) }
+}
+
+impl ToColumnValue for u16 {
+    fn kind() -> ValueKind { .UInt16 }
+    fn nullable() -> bool { false }
+    fn append(v: u16, mut r: ColumnValues) -> bool { r.data.push_u16_le(v); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u16_le(0) }
+}
+
+impl ToColumnValue for u32 {
+    fn kind() -> ValueKind { .UInt32 }
+    fn nullable() -> bool { false }
+    fn append(v: u32, mut r: ColumnValues) -> bool { r.data.push_u32_le(v); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u32_le(0) }
+}
+
+impl ToColumnValue for u64 {
+    fn kind() -> ValueKind { .UInt64 }
+    fn nullable() -> bool { false }
+    fn append(v: u64, mut r: ColumnValues) -> bool { r.data.push_u64_le(v); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u64_le(0) }
+}
+
+impl ToColumnValue for f32 {
+    fn kind() -> ValueKind { .Float32 }
+    fn nullable() -> bool { false }
+    fn append(v: f32, mut r: ColumnValues) -> bool { r.data.push_u32_le(v.to_bits()); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u32_le(0) }
+}
+
+impl ToColumnValue for f64 {
+    fn kind() -> ValueKind { .Float64 }
+    fn nullable() -> bool { false }
+    fn append(v: f64, mut r: ColumnValues) -> bool { r.data.push_u64_le(v.to_bits()); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u64_le(0) }
+}
+
+impl ToColumnValue for bool {
+    fn kind() -> ValueKind { .Bool }
+    fn nullable() -> bool { false }
+    fn append(v: bool, mut r: ColumnValues) -> bool { r.data.push_byte(if v { 1 } else { 0 }); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_byte(0) }
+}
+
+impl ToColumnValue for str {
+    fn kind() -> ValueKind { .Text }
+    fn nullable() -> bool { false }
+    fn append(v: str, mut r: ColumnValues) -> bool { r.data.push_str(v); true }
+    fn append_null(mut r: ColumnValues) {}
+}
+
+/// Bytes that need not be UTF-8.
+impl ToColumnValue for std.bytes.Bytes {
+    fn kind() -> ValueKind { .Bytes }
+    fn nullable() -> bool { false }
+    fn append(v: std.bytes.Bytes, mut r: ColumnValues) -> bool { r.data.push_bytes(v.view_of()); true }
+    fn append_null(mut r: ColumnValues) {}
+}
+
+/// Sent as text, which chDB converts to the declared Decimal type exactly.
+impl ToColumnValue for decimal.Decimal {
+    fn kind() -> ValueKind { .Decimal }
+    fn nullable() -> bool { false }
+    fn append(v: decimal.Decimal, mut r: ColumnValues) -> bool { r.data.push_str(v.to_str()); true }
+    fn append_null(mut r: ColumnValues) {}
+}
+
+impl ToColumnValue for std.time.Date {
+    fn kind() -> ValueKind { .Date }
+    fn nullable() -> bool { false }
+    fn append(v: std.time.Date, mut r: ColumnValues) -> bool {
+        // A year so far out that its day count does not fit 32 bits is sent
+        // as the nearest day that does, not wrapped around to an unrelated
+        // date. chDB limits the value further to what the declared type
+        // holds, as it does for any date out of a Date's range.
+        let days = std.time.days_from_civil(v)
+        let nearest = if days > 2147483647 { 2147483647 } else if days < -2147483648 { -2147483648 } else { days }
+        r.data.push_u32_le((nearest.cast_unsigned() & 4294967295).to_u32())
+        true
+    }
+    fn append_null(mut r: ColumnValues) { r.data.push_u32_le(0) }
+}
+
+impl ToColumnValue for std.time.Timestamp {
+    fn kind() -> ValueKind { .Timestamp }
+    fn nullable() -> bool { false }
+    fn append(v: std.time.Timestamp, mut r: ColumnValues) -> bool { r.data.push_u64_le(v.ns.cast_unsigned()); true }
+    fn append_null(mut r: ColumnValues) { r.data.push_u64_le(0) }
+}
+
+/// `.None` is NULL.
+impl<T: ToColumnValue> ToColumnValue for Option<T> {
+    fn kind() -> ValueKind { T.kind() }
+    fn nullable() -> bool { true }
+    fn append(v: Option<T>, mut r: ColumnValues) -> bool {
+        if v is .Some(x) {
+            return T.append(x, mut r)
+        }
+        T.append_null(mut r)
+        false
+    }
+    fn append_null(mut r: ColumnValues) { T.append_null(mut r) }
+}
+
+// The bytes one value of `kind` takes: 0 for text and bytes, whose values
+// are found through offsets.
+priv fn bytes_per_value(kind: ValueKind) -> u64 {
+    match kind {
+        .Int8 => 1
+        .UInt8 => 1
+        .Bool => 1
+        .Int16 => 2
+        .UInt16 => 2
+        .Int32 => 4
+        .UInt32 => 4
+        .Float32 => 4
+        .Date => 4
+        .Int64 => 8
+        .UInt64 => 8
+        .Float64 => 8
+        .Timestamp => 8
+        .Text => 0
+        .Bytes => 0
+        .Decimal => 0
+    }
+}
+
+// Refuses values whose buffers are not what their kind says they are.
+//
+// chDB reads `rows` values of the kind's width, or as many text bytes as the
+// last offset says, with no way to know how large the buffers really are.
+// `ToColumnValue` can be implemented outside this package, and an
+// implementation can name one kind and append the bytes of another, so the
+// buffers are measured here, at the last point before chDB is told to read
+// them. The checks are a few comparisons per column, not per row: the
+// offsets were written by `ColumnValues.of` as `data` grew, so only their
+// number and the last one can be off.
+priv fn check_buffers(values: ColumnValues) fails { Error } {
+    let width = bytes_per_value(values.kind)
+    let consistent = if width == 0 {
+        if values.data.len() > 2147483647 {
+            fail Error { kind: .Argument, code: 0, message: "a column of text holds more than 2 GiB" }
+        }
+        values.offsets.len() == (values.rows + 1) * 4
+            && std.bytes.load_u32_le(values.offsets.view_of(), values.rows * 4).to_u64() == values.data.len()
+    } else {
+        values.offsets.is_empty() && values.data.len() == values.rows * width
+    }
+    // One validity bit per row, when any row is NULL.
+    let marked = values.null_count == 0 || (values.null_count <= values.rows && values.validity.len() * 8 >= values.rows)
+    if !consistent || !marked {
+        fail Error { kind: .Argument, code: 0, message: "the values of a column do not have the layout of the kind ${values.kind} they are declared as" }
+    }
+}

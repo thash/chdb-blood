@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// The data formats that results are written in and inserts are read from.
+namespace chdb
+
+/// A ClickHouse data format. Where a function takes a `Format`, write the
+/// variant with a leading dot: `conn.query(sql, .JSONEachRow)`.
+///
+/// The variants are the formats in common use, spelled as ClickHouse spells
+/// them. Every other format ClickHouse has goes through `Named`:
+/// `.Named("Prometheus")`. A misspelt name there is found only when the
+/// statement runs, as error 73.
+///
+/// Most formats work in both directions. The `Pretty` family, `Vertical`,
+/// `Markdown` and `Null` only write; `LineAsString` only reads.
+@derive(Eq, Show)
+pub enum Format {
+    /// Comma-separated values; strings in double quotes.
+    CSV
+    /// CSV with a first line of column names.
+    CSVWithNames
+    /// CSV with a line of column names and a line of column types.
+    CSVWithNamesAndTypes
+    /// Tab-separated values, with `\t`, `\n` and `\\` escaped.
+    TSV
+    /// Tab-separated values without escaping: the bytes of each value as
+    /// they are.
+    TSVRaw
+    /// TSV with a first line of column names.
+    TSVWithNames
+    /// TSV with a line of column names and a line of column types.
+    TSVWithNamesAndTypes
+    /// Rows as SQL tuples, `(1, 'a'), (2, 'b')`, as in `INSERT ... VALUES`.
+    Values
+    /// One JSON document with `meta`, `data`, `rows` and statistics.
+    JSON
+    /// As `JSON`, with each row an array instead of an object.
+    JSONCompact
+    /// One JSON object per line.
+    JSONEachRow
+    /// One JSON array per line.
+    JSONCompactEachRow
+    /// `JSONCompactEachRow` with a first line of column names.
+    JSONCompactEachRowWithNames
+    /// `JSONCompactEachRow` with lines of column names and types.
+    JSONCompactEachRowWithNamesAndTypes
+    /// `JSONEachRow` with every value written as a string.
+    JSONStringsEachRow
+    /// One JSON object whose members are the rows.
+    JSONObjectEachRow
+    /// Apache Parquet. Binary.
+    Parquet
+    /// Apache Arrow, file layout. Binary.
+    Arrow
+    /// Apache Arrow, stream layout. Binary.
+    ArrowStream
+    /// Apache ORC. Binary.
+    ORC
+    /// Apache Avro. Binary.
+    Avro
+    /// ClickHouse's own columnar format, the fastest to write and read. Binary.
+    Native
+    /// Values back to back in their binary form, row by row.
+    RowBinary
+    /// `RowBinary` preceded by the column names.
+    RowBinaryWithNames
+    /// `RowBinary` preceded by the column names and types.
+    RowBinaryWithNamesAndTypes
+    /// MessagePack. Binary.
+    MsgPack
+    /// A table drawn with box characters and terminal colours.
+    Pretty
+    /// `Pretty` with less space between rows.
+    PrettyCompact
+    /// `Pretty` with spaces instead of a drawn grid.
+    PrettySpace
+    /// `Pretty` without terminal colour codes.
+    PrettyNoEscapes
+    /// One `name: value` line per column, for wide rows.
+    Vertical
+    /// A Markdown table.
+    Markdown
+    /// Input only: each line is one row with a single String column.
+    LineAsString
+    /// The whole input or output is one value, as it is.
+    RawBLOB
+    /// Output only: the query runs and its result is thrown away.
+    Null
+    /// Any other format, by the name ClickHouse knows it under.
+    Named(str)
+}
+
+/// The name ClickHouse knows the format under.
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .CSV => "CSV"
+        .CSVWithNames => "CSVWithNames"
+        .CSVWithNamesAndTypes => "CSVWithNamesAndTypes"
+        .TSV => "TSV"
+        .TSVRaw => "TSVRaw"
+        .TSVWithNames => "TSVWithNames"
+        .TSVWithNamesAndTypes => "TSVWithNamesAndTypes"
+        .Values => "Values"
+        .JSON => "JSON"
+        .JSONCompact => "JSONCompact"
+        .JSONEachRow => "JSONEachRow"
+        .JSONCompactEachRow => "JSONCompactEachRow"
+        .JSONCompactEachRowWithNames => "JSONCompactEachRowWithNames"
+        .JSONCompactEachRowWithNamesAndTypes => "JSONCompactEachRowWithNamesAndTypes"
+        .JSONStringsEachRow => "JSONStringsEachRow"
+        .JSONObjectEachRow => "JSONObjectEachRow"
+        .Parquet => "Parquet"
+        .Arrow => "Arrow"
+        .ArrowStream => "ArrowStream"
+        .ORC => "ORC"
+        .Avro => "Avro"
+        .Native => "Native"
+        .RowBinary => "RowBinary"
+        .RowBinaryWithNames => "RowBinaryWithNames"
+        .RowBinaryWithNamesAndTypes => "RowBinaryWithNamesAndTypes"
+        .MsgPack => "MsgPack"
+        .Pretty => "Pretty"
+        .PrettyCompact => "PrettyCompact"
+        .PrettySpace => "PrettySpace"
+        .PrettyNoEscapes => "PrettyNoEscapes"
+        .Vertical => "Vertical"
+        .Markdown => "Markdown"
+        .LineAsString => "LineAsString"
+        .RawBLOB => "RawBLOB"
+        .Null => "Null"
+        .Named(name) => name.clone()
+    }
+}

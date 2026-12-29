@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Writing the open options as a struct literal instead of through the
+// functions that check them.
+//
+// expect: privacy_violation
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let o = chdb.OpenOptions { path: .None, read_only: false, engine_signal_handlers: true, args: [] }
+    let db = chdb.Database.open_with(o)?
+    chdb.Database.close(move db)
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

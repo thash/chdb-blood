@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests of scalar_arguments.blood on Arrow arrays built by hand.
+//
+// The tests in tests/udf run real functions under chDB, but chDB always
+// passes arrays that start at their first value and use 32-bit offsets. The
+// Arrow format allows more: an array may be a slice (`offset`), text and
+// lists may have 64-bit offsets, a boolean is one bit per value. Those paths
+// are exercised here, on memory laid out the way a C producer would, because
+// a path that only "should" work is where the mistakes hide.
+
+// C memory for one test: every block is freed at the end, so the sanitizer's
+// leak check stays quiet for the test itself.
+priv struct CMemory {
+    blocks: Vec<u64>
+}
+
+priv fn CMemory.bytes(mut m: CMemory, bytes: [u8]) -> u64 needs { Sys } fails { Error } {
+    // Exactly as large as its contents, so that the sanitizer sees a read
+    // that goes even one byte too far. An empty buffer still gets an address.
+    let size = if bytes.len() == 0 { 1 } else { bytes.len() }
+    let .Some(block) = Sys.malloc(std.ffi.CSize.from_u64(size)) else {
+        fail internal_error("out of memory in a test")
+    }
+    if bytes.len() > 0 {
+        let _ = Sys.store_bytes(Address { raw: block.raw }, bytes, std.ffi.CSize.from_u64(bytes.len()))
+    }
+    m.blocks.push(block.raw)
+    block.raw
+}
+
+// A NUL-terminated copy of `text`.
+priv fn CMemory.text(mut m: CMemory, text: str) -> u64 needs { Sys } fails { Error } {
+    let terminated = std.bytes.Bytes.new()
+    terminated.push_str(text)
+    terminated.push_byte(0)
+    m.bytes(terminated.view_of())?
+}
+
+// An array of 64-bit words: pointers, or 64-bit values.
+priv fn CMemory.words(mut m: CMemory, words: [u64]) -> u64 needs { Sys } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    for w in words {
+        bytes.push_u64_le(w)
+    }
+    m.bytes(bytes.view_of())?
+}
+
+priv fn CMemory.i32s(mut m: CMemory, values: [i32]) -> u64 needs { Sys } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    for v in values {
+        bytes.push_u32_le((v.to_i64().cast_unsigned() & 4294967295).to_u32())
+    }
+    m.bytes(bytes.view_of())?
+}
+
+// A struct ArrowSchema. `release` only has to be non-zero: nothing here calls it.
+priv fn CMemory.schema(mut m: CMemory, format: str, name: str, children: [u64]) -> u64 needs { Sys } fails { Error } {
+    let raw = RawArrowSchema {
+        format: m.text(format)?,
+        name: m.text(name)?,
+        metadata: 0,
+        flags: 2,
+        n_children: children.len().cast_signed(),
+        children: if children.len() == 0 { 0 } else { m.words(children)? },
+        dictionary: 0,
+        release: 1,
+        private_data: 0,
+    }
+    let at = m.bytes(std.bytes.Bytes.zeroed(SCHEMA_BYTES).view_of())?
+    let _ = Sys.store_schema(Address { raw: at }, raw, std.ffi.CSize.from_u64(SCHEMA_BYTES))
+    at
+}
+
+// A struct ArrowArray.
+priv fn CMemory.array(mut m: CMemory, length: i64, null_count: i64, offset: i64, buffers: [u64], children: [u64]) -> u64 needs { Sys } fails { Error } {
+    let raw = RawArrowArray {
+        length,
+        null_count,
+        offset,
+        n_buffers: buffers.len().cast_signed(),
+        n_children: children.len().cast_signed(),
+        buffers: m.words(buffers)?,
+        children: if children.len() == 0 { 0 } else { m.words(children)? },
+        dictionary: 0,
+        release: 1,
+        private_data: 0,
+    }
+    let at = m.bytes(std.bytes.Bytes.zeroed(ARRAY_BYTES).view_of())?
+    let _ = Sys.store_array(Address { raw: at }, raw, std.ffi.CSize.from_u64(ARRAY_BYTES))
+    at
+}
+
+priv fn CMemory.free_all(m: CMemory) needs { Sys } {
+    for block in m.blocks {
+        Sys.free(CBlock { raw: block })
+    }
+}
+
+// The message of the failure `read_arguments` ends with, or "" if it succeeds.
+priv fn arguments_refusal(schema: u64, array: u64) -> str needs { Sys } {
+    try { let _ = read_arguments(ArgumentSchema { raw: schema }, Arguments { raw: array })?; "" } catch { e => e.message }
+}
+
+test "sliced arrays, 64-bit offsets and bit-packed booleans are read at the right rows" {
+    provide { Sys } {
+        let m = CMemory { blocks: Vec.new() }
+        defer m.free_all()
+
+        // a: Int64, a slice that starts at its second value; position 3 is NULL.
+        let a_values = m.words([100, 101, 102, 103, 104, 105, 106])?
+        let a_valid = m.bytes([119])?    // 0b01110111
+        let a = m.array(6, 1, 1, [a_valid, a_values], [])?
+        // b: text with 32-bit offsets.
+        let b_offsets = m.i32s([0, 4, 7, 7, 12, 16])?
+        let b_data = m.bytes("zeroonethreefour")?
+        let b = m.array(5, 0, 0, [0, b_offsets, b_data], [])?
+        // c: a list of Int32, itself a slice; its child is not.
+        let c_offsets = m.i32s([0, 1, 3, 3, 6, 7])?
+        let c_items = m.array(7, 0, 0, [0, m.i32s([9, 8, 7, 6, 5, 4, 3])?], [])?
+        let c = m.array(4, 0, 1, [0, c_offsets], [c_items])?
+        // d: booleans, one bit each, a slice that starts in the middle of a byte.
+        let d_bits = m.bytes([180, 5])?    // 0b10110100, 0b00000101
+        let d = m.array(8, 0, 3, [0, d_bits], [])?
+        // e: text with 64-bit offsets.
+        let e_offsets = m.words([0, 1, 3, 3, 7])?
+        let e = m.array(4, 0, 0, [0, e_offsets, m.bytes("abbdddd")?], [])?
+        // f: a struct that is a slice, around an Int16 child that is not.
+        let f_g = m.array(6, 0, 0, [0, m.bytes([1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0])?], [])?
+        let f = m.array(4, 0, 1, [0], [f_g])?
+
+        let schema = m.schema("+s", "", [
+            m.schema("l", "a", [])?,
+            m.schema("u", "b", [])?,
+            m.schema("+l", "c", [m.schema("i", "item", [])?])?,
+            m.schema("b", "d", [])?,
+            m.schema("U", "e", [])?,
+            m.schema("+s", "f", [m.schema("s", "g", [])?])?,
+        ])?
+        // The arguments are rows 1, 2 and 3 of each child.
+        let root = m.array(3, 0, 1, [0], [a, b, c, d, e, f])?
+
+        let args = read_arguments(ArgumentSchema { raw: schema }, Arguments { raw: root })?
+        assert args.row_count() == 3
+        assert args.column_count() == 6
+
+        assert args.get<Option<i64>>(0, 0)? == .Some(102)
+        assert args.get<Option<i64>>(0, 1)? == .None
+        assert args.get<Option<i64>>(0, 2)? == .Some(104)
+
+        assert args.get<str>(1, 0)? == "one"
+        assert args.get<str>(1, 1)? == ""
+        assert args.get<str>(1, 2)? == "three"
+
+        assert args.get<Vec<i32>>(2, 0)?.len() == 0
+        assert args.get<Vec<i32>>(2, 1)? == [6, 5, 4]
+        assert args.get<Vec<i32>>(2, 2)? == [3]
+
+        assert args.get<bool>(3, 0)?
+        assert args.get<bool>(3, 1)?
+        assert !args.get<bool>(3, 2)?
+
+        assert args.get<str>(4, 0)? == "bb"
+        assert args.get<str>(4, 1)? == ""
+        assert args.get<str>(4, 2)? == "dddd"
+
+        let .Some(f_column) = args.column(5) else { fail internal_error("no column f") }
+        let .Some(g_column) = f_column.child(0) else { fail internal_error("no column f.g") }
+        assert g_column.name() == "f.g"
+        assert g_column.get<i16>(0)? == 3
+        assert g_column.get<i16>(1)? == 4
+        assert g_column.get<i16>(2)? == 5
+    }
+}
+
+test "times, timestamps, decimals and fixed-width bytes are read by their Arrow type" {
+    provide { Sys } {
+        let m = CMemory { blocks: Vec.new() }
+        defer m.free_all()
+
+        // One row of each. Milliseconds of a day in 32 bits; microseconds
+        // since the epoch in 64; a 64-bit decimal with two digits; four bytes.
+        let time = m.array(1, 0, 0, [0, m.i32s([3723004])?], [])?
+        let instant = m.array(1, 0, 0, [0, m.words([1798588799123456])?], [])?
+        let amount = m.array(1, 0, 0, [0, m.words([18446744073709551491])?], [])?    // -125
+        let code = m.array(1, 0, 0, [0, m.bytes("ABCD")?], [])?
+        let schema = m.schema("+s", "", [
+            m.schema("ttm", "", [])?,
+            m.schema("tsu:Asia/Tokyo", "", [])?,
+            m.schema("d:12,2,64", "", [])?,
+            m.schema("w:4", "", [])?,
+        ])?
+        let root = m.array(1, 0, 0, [0], [time, instant, amount, code])?
+
+        let args = read_arguments(ArgumentSchema { raw: schema }, Arguments { raw: root })?
+        // Arguments without a name are c0, c1, ... as chDB names them.
+        assert args.find("c2") == .Some(2)
+        assert args.get<std.time.Duration>(0, 0)?.ns == 3723004000000
+        assert args.get<std.time.Timestamp>(1, 0)?.ns == 1798588799123456000
+        assert args.get<decimal.Decimal>(2, 0)?.to_str() == "-1.25"
+        assert std.bytes.eq(args.get<std.bytes.Bytes>(3, 0)?.view_of(), "ABCD")
+    }
+}
+
+test "arrays that are not what the format promises are refused, not read" {
+    provide { Sys } {
+        let m = CMemory { blocks: Vec.new() }
+        defer m.free_all()
+
+        let int_schema = m.schema("+s", "", [m.schema("l", "", [])?])?
+        let ints = m.array(2, 0, 0, [0, m.words([1, 2])?], [])?
+        assert arguments_refusal(int_schema, m.array(2, 0, 0, [0], [ints])?) == ""
+
+        // More rows asked of a child than it has.
+        assert std.text.contains(arguments_refusal(int_schema, m.array(3, 0, 0, [0], [ints])?), "fewer than its parent needs")
+        assert std.text.contains(arguments_refusal(int_schema, m.array(1, 0, 5, [0], [ints])?), "fewer than")
+        // A negative size.
+        assert std.text.contains(arguments_refusal(int_schema, m.array(-1, 0, 0, [0], [ints])?), "negative size")
+        // No value buffer.
+        let no_buffer = m.array(2, 0, 0, [0], [])?
+        assert std.text.contains(arguments_refusal(int_schema, m.array(2, 0, 0, [0], [no_buffer])?), "no value buffer")
+        // The schema and the data disagree about the children.
+        assert std.text.contains(arguments_refusal(int_schema, m.array(2, 0, 0, [0], [])?), "disagree about its children")
+        // A type this package does not read, and something that is not a struct.
+        let unknown = m.schema("+s", "", [m.schema("vu", "", [])?])?
+        assert std.text.contains(arguments_refusal(unknown, m.array(2, 0, 0, [0], [ints])?), "Arrow type `vu`")
+        assert std.text.contains(arguments_refusal(m.schema("l", "", [])?, ints), "not as a struct of arrays")
+        // NULL where an array should be.
+        assert std.text.contains(arguments_refusal(int_schema, 0), "no data")
+
+        // Offsets that go backwards, and a list that points past its elements.
+        let text_schema = m.schema("+s", "", [m.schema("u", "", [])?])?
+        let backwards = m.array(2, 0, 0, [0, m.i32s([0, 5, 3])?, m.bytes("abcde")?], [])?
+        assert std.text.contains(arguments_refusal(text_schema, m.array(2, 0, 0, [0], [backwards])?), "offsets that go backwards")
+        let list_schema = m.schema("+s", "", [m.schema("+l", "", [m.schema("l", "item", [])?])?])?
+        let past = m.array(1, 0, 0, [0, m.i32s([0, 9])?], [ints])?
+        assert std.text.contains(arguments_refusal(list_schema, m.array(1, 0, 0, [0], [past])?), "past the end of its elements")
+    }
+}

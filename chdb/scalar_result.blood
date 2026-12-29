@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// The result of a scalar function call, written as the Arrow array chDB
+/// takes back.
+///
+/// The array has to outlive the entry point: chDB reads it after the call
+/// returns and says when it is done by calling a release callback. So the
+/// buffers are a malloc block, not a Blood buffer that would be freed when
+/// the function that built it returns, and the release callback frees it.
+///
+/// chDB converts the values to the function's declared return type as CAST
+/// does, so text is a way to return any type `ColumnValues` has no kind for:
+/// `"[1, 2, 3]"` for an Array.
+namespace chdb
+
+// The Arrow format string for values of `kind`. A Bool goes as the UInt8 it
+// is stored as, which is also how chDB passes one in; chDB casts it.
+priv fn arrow_format(kind: ValueKind) -> str {
+    match kind {
+        .Int8 => "c"
+        .Int16 => "s"
+        .Int32 => "i"
+        .Int64 => "l"
+        .UInt8 => "C"
+        .UInt16 => "S"
+        .UInt32 => "I"
+        .UInt64 => "L"
+        .Float32 => "f"
+        .Float64 => "g"
+        .Bool => "C"
+        .Text => "u"
+        .Bytes => "z"
+        .Decimal => "u"
+        .Date => "tdD"
+        .Timestamp => "tsn:UTC"
+    }
+}
+
+// Rounds `n` up to a multiple of 8, the alignment of every Arrow buffer here.
+priv fn padded(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+/// Writes `result` where chDB asked for the result of a call. `rows` is the
+/// number of rows the call was given, which the result has to match.
+///
+/// `release_schema` and `release_array` are the C functions chDB calls when
+/// it has taken the values; the package `chdb.udf` has the pair. What they
+/// have to do is fixed by what this function allocates: each of the two
+/// structs gets one malloc block, whose address is its `private_data`, and
+/// the release callback frees that block and sets the struct's `release`
+/// field to NULL, which is how Arrow marks a struct as released.
+///
+/// The callbacks are parameters, and do not live in this package, because a
+/// package that defines a function for C to call makes every program that
+/// depends on it approve that function by name (`allow_callbacks`). Programs
+/// that only run queries should not be asked.
+pub fn write_result(
+    schema: ResultSchema,
+    array: ResultArray,
+    result: ColumnValues,
+    rows: u64,
+    release_schema: std.ffi.CFn<fn(ReleasedSchema) -> ()>,
+    release_array: std.ffi.CFn<fn(ReleasedArray) -> ()>,
+) needs { Sys } fails { Error } {
+    if result.rows != rows {
+        fail Error { kind: .Argument, code: 0, message: "the function returned ${result.rows} values for $rows rows" }
+    }
+    if release_schema.is_null() || release_array.is_null() {
+        fail Error { kind: .Argument, code: 0, message: "a release callback is null" }
+    }
+    check_buffers(result)?
+
+    // The array: one malloc block that holds the table of buffer pointers and
+    // then the buffers themselves, so that releasing it is one free.
+    let has_validity = result.null_count > 0
+    let has_offsets = !result.offsets.is_empty()
+    let table_bytes: u64 = 24
+    let validity_at = table_bytes
+    let offsets_at = validity_at + padded(result.validity.len())
+    let data_at = offsets_at + padded(result.offsets.len())
+    let total = data_at + padded(result.data.len())
+    let .Some(block) = Sys.malloc(std.ffi.CSize.from_u64(total)) else {
+        fail Error { kind: .Argument, code: 0, message: "out of memory for the result of a scalar function" }
+    }
+    // Arrow buffer order: validity, then offsets for text, then the values.
+    let pointers: Vec<u64> = [0, 0, 0]
+    if has_validity {
+        pointers[0] = block.raw + validity_at
+        let _ = Sys.store_bytes(Address { raw: block.raw + validity_at }, result.validity.view_of(), std.ffi.CSize.from_u64(result.validity.len()))
+    }
+    if has_offsets {
+        pointers[1] = block.raw + offsets_at
+        pointers[2] = block.raw + data_at
+        let _ = Sys.store_bytes(Address { raw: block.raw + offsets_at }, result.offsets.view_of(), std.ffi.CSize.from_u64(result.offsets.len()))
+    } else {
+        pointers[1] = block.raw + data_at
+    }
+    if !result.data.is_empty() {
+        let _ = Sys.store_bytes(Address { raw: block.raw + data_at }, result.data.view_of(), std.ffi.CSize.from_u64(result.data.len()))
+    }
+    let _ = Sys.store_words(Address { raw: block.raw }, pointers, std.ffi.CSize.from_u64(table_bytes))
+
+    // The schema: one block with the format string. Its terminating NUL
+    // doubles as the empty string that the name points to.
+    let format = arrow_format(result.kind)
+    let format_len = format.len()
+    let .Some(text) = Sys.malloc(std.ffi.CSize.from_u64(format_len + 1)) else {
+        Sys.free(block)
+        fail Error { kind: .Argument, code: 0, message: "out of memory for the result of a scalar function" }
+    }
+    let terminated = std.bytes.Bytes.new()
+    terminated.push_str(format)
+    terminated.push_byte(0)
+    let _ = Sys.store_bytes(Address { raw: text.raw }, terminated.view_of(), std.ffi.CSize.from_u64(format_len + 1))
+
+    let raw_schema = RawArrowSchema {
+        format: text.raw,
+        name: text.raw + format_len,
+        metadata: 0,
+        flags: if has_validity || result.nullable { FLAG_NULLABLE } else { 0 },
+        n_children: 0,
+        children: 0,
+        dictionary: 0,
+        release: release_schema.raw(),
+        private_data: text.raw,
+    }
+    let raw_array = RawArrowArray {
+        length: rows.cast_signed(),
+        null_count: result.null_count.cast_signed(),
+        offset: 0,
+        n_buffers: if has_offsets { 3 } else { 2 },
+        n_children: 0,
+        buffers: block.raw,
+        children: 0,
+        dictionary: 0,
+        release: release_array.raw(),
+        private_data: block.raw,
+    }
+    let _ = Sys.store_schema(Address { raw: schema.raw }, raw_schema, std.ffi.CSize.from_u64(SCHEMA_BYTES))
+    let _ = Sys.store_array(Address { raw: array.raw }, raw_array, std.ffi.CSize.from_u64(ARRAY_BYTES))
+}
+
+/// Writes `message` as the reason a call failed. chDB makes it part of the
+/// query's error. A message longer than the buffer is cut.
+pub fn write_error(error: ErrorBuffer, size: ErrorSize, message: str) needs { Sys } {
+    let room = size.raw
+    if error.raw == 0 || room == 0 {
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_str(message)
+    // A NUL inside the message would end it early; show it instead.
+    for i in 0..text.len() {
+        if text.view_of()[i] == 0 {
+            text.set(i, 63)
+        }
+    }
+    let n = if text.len() < room - 1 { text.len() } else { room - 1 }
+    text.resize(n, 0)
+    text.push_byte(0)
+    let _ = Sys.store_bytes(Address { raw: error.raw }, text.view_of(), std.ffi.CSize.from_u64(n + 1))
+}

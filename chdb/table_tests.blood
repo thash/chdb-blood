@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// As in query_tests.blood, nothing here calls chdb.shutdown().
+
+@derive(Row)
+struct Person {
+    name: str
+    age: u8
+    score: f64
+}
+
+@derive(Row, Copy)
+struct Integers {
+    a: i8
+    b: i16
+    c: i32
+    d: i64
+    e: u8
+    f: u16
+    g: u32
+    h: u64
+}
+
+@derive(Row, Copy)
+struct Wide {
+    v: i64
+}
+
+@derive(Row, Copy)
+struct Narrow {
+    v: u8
+}
+
+@derive(Row)
+struct Maybe {
+    n: Option<i32>
+    s: Option<str>
+}
+
+@derive(Row, Copy)
+struct Strict {
+    n: i32
+}
+
+@derive(Row, Copy)
+struct Money {
+    small: decimal.Decimal
+    medium: decimal.Decimal
+    large: decimal.Decimal
+    total: decimal.Decimal
+}
+
+@derive(Row, Copy)
+struct Amount {
+    v: decimal.Decimal
+}
+
+@derive(Row)
+struct Numbered {
+    n: u64
+    s: str
+}
+
+@derive(Row, Copy)
+struct Flags {
+    yes: bool
+    no: bool
+    compared: bool
+}
+
+@derive(Row, Copy)
+struct Times {
+    d: u16
+    d32: i32
+    dt: u32
+    dt64: i64
+}
+
+@derive(Row)
+struct Raw {
+    v: std.bytes.Bytes
+}
+
+@derive(Row)
+struct Text {
+    v: str
+}
+
+@derive(Row, Copy)
+struct Single {
+    v: f32
+}
+
+// Runs `sql` as rows of `Wide` and returns the failure, or "" if it worked.
+priv fn decode_failure<T: Row>(conn: Connection, sql: str) -> Error needs { Sys } {
+    try {
+        let _ = conn.query_as<T>(sql)?
+        Error { kind: .Query, code: -1, message: "" }
+    } catch { e => e }
+}
+
+test "rows are read into a derived struct by column name" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // The columns come in another order than the fields, with one extra.
+        let people = conn.query_as<Person>("
+            SELECT * FROM (
+                SELECT 1.5 AS score, 'アリス' AS name, toUInt8(30) AS age, 'ignored' AS extra
+                UNION ALL
+                SELECT 2.25, 'Bob', toUInt8(41), ''
+            ) ORDER BY age")?
+        assert people.len() == 2
+        assert people[0].name == "アリス"
+        assert people[0].age == 30
+        assert people[0].score == 1.5
+        assert people[1].name == "Bob"
+        assert people[1].age == 41
+        assert people[1].score == 2.25
+    }
+}
+
+test "every integer width is read, at both ends of its range" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rows = conn.query_as<Integers>("
+            SELECT * FROM (
+                SELECT toInt8(-128) AS a, toInt16(-32768) AS b, toInt32(-2147483648) AS c, toInt64(-9223372036854775808) AS d,
+                       toUInt8(255) AS e, toUInt16(65535) AS f, toUInt32(4294967295) AS g, toUInt64(18446744073709551615) AS h
+                UNION ALL
+                SELECT toInt8(127), toInt16(32767), toInt32(2147483647), toInt64(9223372036854775807),
+                       toUInt8(0), toUInt16(0), toUInt32(0), toUInt64(0)
+            ) ORDER BY a")?
+        assert rows.len() == 2
+        assert rows[0].a == -128
+        assert rows[0].b == -32768
+        assert rows[0].c == -2147483648
+        assert rows[0].d == -9223372036854775807 - 1
+        assert rows[0].e == 255
+        assert rows[0].f == 65535
+        assert rows[0].g == 4294967295
+        assert rows[0].h == 18446744073709551615
+        assert rows[1].a == 127
+        assert rows[1].d == 9223372036854775807
+        assert rows[1].h == 0
+    }
+}
+
+test "a narrower column widens, and a value that does not fit is refused" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert conn.query_as<Wide>("SELECT toInt8(-5) AS v")?[0].v == -5
+        assert conn.query_as<Wide>("SELECT toUInt32(4000000000) AS v")?[0].v == 4000000000
+        assert conn.query_as<Narrow>("SELECT toInt64(200) AS v")?[0].v == 200
+
+        let too_big = decode_failure<Wide>(conn, "SELECT toUInt64(9223372036854775808) AS v")
+        assert too_big.kind == ErrorKind.Decode
+        assert std.text.contains(too_big.message, "does not fit i64")
+
+        let negative = decode_failure<Narrow>(conn, "SELECT toInt8(-1) AS v")
+        assert negative.kind == ErrorKind.Decode
+        assert std.text.contains(negative.message, "-1")
+
+        let large = decode_failure<Narrow>(conn, "SELECT toUInt16(256) AS v")
+        assert large.kind == ErrorKind.Decode
+        assert std.text.contains(large.message, "256")
+    }
+}
+
+test "NULL is None, and NULL without an Option is refused" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rows = conn.query_as<Maybe>("
+            SELECT if(number = 1, NULL, toInt32(number) * 10) AS n, if(number = 0, NULL, concat('行', toString(number))) AS s
+            FROM numbers(3) ORDER BY number")?
+        assert rows.len() == 3
+        assert rows[0].n == .Some(0)
+        assert rows[0].s is .None
+        assert rows[1].n is .None
+        assert rows[1].s == .Some("行1")
+        assert rows[2].n == .Some(20)
+        assert rows[2].s == .Some("行2")
+
+        // A column that is not Nullable reads into an Option too.
+        let plain = conn.query_as<Maybe>("SELECT toInt32(7) AS n, 'x' AS s")?
+        assert plain[0].n == .Some(7)
+
+        let refused = decode_failure<Strict>(conn, "SELECT CAST(NULL AS Nullable(Int32)) AS n")
+        assert refused.kind == ErrorKind.Decode
+        assert std.text.contains(refused.message, "Option<i32>")
+    }
+}
+
+test "Decimal columns of every width are read exactly" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rows = conn.query_as<Money>("
+            SELECT toDecimal32('12.34', 2) AS small,
+                   toDecimal64('-12.34', 2) AS medium,
+                   toDecimal128('-1234567890123456789.0123', 4) AS large,
+                   sum(toDecimal64('80980.55', 2)) AS total")?
+        assert rows.len() == 1
+        assert rows[0].small.to_str() == "12.34"
+        assert rows[0].medium.to_str() == "-12.34"
+        assert rows[0].large.to_str() == "-1234567890123456789.0123"
+        // sum() widens to Decimal(38, 2), which arrives as 16 bytes.
+        assert rows[0].total.to_str() == "80980.55"
+
+        // 0.10 + 0.20 stays exact all the way into Blood.
+        let cents = conn.query_as<Amount>("SELECT toDecimal64('0.10', 2) + toDecimal64('0.20', 2) AS v")?
+        assert cents[0].v == decimal.Decimal.parse_exact("0.30")?
+
+        // An integer is a decimal without a fraction.
+        assert conn.query_as<Amount>("SELECT toInt32(-7) AS v")?[0].v.to_str() == "-7"
+
+        // Decimal256 is read as long as the value itself fits.
+        assert conn.query_as<Amount>("SELECT toDecimal256('-1.5', 1) AS v")?[0].v.to_str() == "-1.5"
+    }
+}
+
+test "a decimal is never read as an integer or a float, and one that is too wide is refused" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // The stored integer is 1234; handing that out as 1234 would be wrong.
+        let as_int = decode_failure<Wide>(conn, "SELECT toDecimal64('12.34', 2) AS v")
+        assert as_int.kind == ErrorKind.Decode
+        assert std.text.contains(as_int.message, "Decimal(18, 2)")
+
+        // 10^37 needs 123 bits; decimal.Decimal has 96.
+        let wide = decode_failure<Amount>(conn, "SELECT toDecimal128('10000000000000000000000000000000000000', 0) AS v")
+        assert wide.kind == ErrorKind.Decode
+        assert std.text.contains(wide.message, "96 bits")
+    }
+}
+
+test "booleans, floats and dates are read" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let flags = conn.query_as<Flags>("SELECT true AS yes, false AS no, 2 > 1 AS compared")?
+        assert flags[0].yes
+        assert !flags[0].no
+        assert flags[0].compared
+
+        // Float32 widens to f64; Float64 does not narrow to f32.
+        assert conn.query_as<Person>("SELECT 'x' AS name, toUInt8(1) AS age, toFloat32(0.5) AS score")?[0].score == 0.5
+        assert conn.query_as<Single>("SELECT toFloat32(0.25) AS v")?[0].v == 0.25
+        assert decode_failure<Single>(conn, "SELECT 0.25 AS v").kind == ErrorKind.Decode
+
+        // Days since 1970-01-01, and seconds or milliseconds since that midnight in UTC.
+        let times = conn.query_as<Times>("
+            SELECT toDate('2026-01-05') AS d, toDate32('1969-12-31') AS d32,
+                   toDateTime('2026-01-05 12:00:00', 'UTC') AS dt,
+                   toDateTime64('2026-01-05 12:00:00.123', 3, 'UTC') AS dt64")?
+        assert times[0].d == 20458
+        assert times[0].d32 == -1
+        assert times[0].dt == 1767614400
+        assert times[0].dt64 == 1767614400123
+    }
+}
+
+test "text is read as str or as bytes" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rows = conn.query_as<Text>("
+            SELECT arrayJoin(['日本語', '', 'a\\0b', 'last']) AS v")?
+        assert rows.len() == 4
+        assert rows[0].v == "日本語"
+        assert rows[1].v == ""
+        assert rows[2].v == "a\x00b"
+        assert rows[3].v == "last"
+
+        assert conn.query_as<Text>("SELECT toLowCardinality('low') AS v")?[0].v == "low"
+
+        // Bytes that are not UTF-8 are refused as str and delivered as Bytes.
+        let broken = decode_failure<Text>(conn, "SELECT unhex('FF00FE') AS v")
+        assert broken.kind == ErrorKind.Decode
+        assert std.text.contains(broken.message, "UTF-8")
+        let raw = conn.query_as<Raw>("SELECT unhex('FF00FE') AS v")?
+        assert std.bytes.eq(raw[0].v.view_of(), [0xFFu8, 0x00u8, 0xFEu8])
+
+        // Fixed-width bytes: FixedString pads with NUL, a UUID is 16 bytes.
+        let fixed = conn.query_as<Raw>("SELECT toFixedString('ab', 4) AS v")?
+        assert std.bytes.eq(fixed[0].v.view_of(), [0x61u8, 0x62u8, 0x00u8, 0x00u8])
+        assert conn.query_as<Raw>("SELECT toUUID('123e4567-e89b-12d3-a456-426614174000') AS v")?[0].v.len() == 16
+        assert decode_failure<Text>(conn, "SELECT toFixedString('ab', 4) AS v").kind == ErrorKind.Decode
+    }
+}
+
+test "a result of several chunks is joined in order" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rows = conn.query_as<Numbered>("SELECT number AS n, concat('行', toString(number)) AS s FROM numbers(200000)")?
+        assert rows.len() == 200000
+        // 65409 is the first row of the second chunk: its text sits at offset 0
+        // of that chunk's bytes.
+        for i in [0u64, 1, 65408, 65409, 65410, 130818, 199999] {
+            assert rows[i].n == i
+            assert rows[i].s == "行$i"
+        }
+    }
+}
+
+test "a table can be inspected column by column" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let t = conn.query_table("SELECT number AS n, toString(number) AS s, if(number = 1, NULL, toDecimal64(number, 2)) AS d FROM numbers(3)")?
+        assert t.row_count() == 3
+        assert t.column_count() == 3
+        assert t.find("s") == .Some(1)
+        assert t.find("missing") is .None
+
+        let .Some(d) = t.column(2) else {
+            assert false
+            return
+        }
+        assert d.name() == "d"
+        assert d.type_name() == "Nullable(Decimal(18, 2))"
+        assert d.kind() == Kind.Decimal
+        assert d.len() == 3
+        assert !d.is_null(0)
+        assert d.is_null(1)
+        assert d.get<Option<decimal.Decimal>>(1)? is .None
+        assert d.get<decimal.Decimal>(2)?.to_str() == "2.00"
+
+        assert t.get<u64>(0, 2)? == 2
+        assert t.get<str>(1, 0)? == "0"
+        assert t.column(3) is .None
+    }
+}
+
+// The database and the connection are closed by the time this returns.
+priv fn table_from_a_closed_database() -> Table needs { Sys } fails { Error } {
+    let db = Database.open_memory()?
+    defer Database.close(move db)
+    let conn = db.connect()?
+    defer Connection.close(move conn)
+    conn.query_table("SELECT 'kept' AS v, 42 AS n")?
+}
+
+test "a table is a copy that outlives its connection and database" {
+    provide { Sys } {
+        let t = table_from_a_closed_database()?
+        // chDB's result, connection and database are gone; the values are not.
+        assert t.rows<Text>()?[0].v == "kept"
+        assert t.get<u8>(1, 0)? == 42
+    }
+}
+
+test "results without rows, without columns, and failed queries" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // No rows: the columns are still described.
+        let empty = conn.query_table("SELECT 1 AS v, 'x' AS s WHERE 0")?
+        assert empty.row_count() == 0
+        assert empty.column_count() == 2
+        assert conn.query_as<Text>("SELECT 'x' AS v WHERE 0")?.len() == 0
+
+        // A statement without a result set has no columns at all.
+        let none = conn.query_table("CREATE TABLE t (x Int32) ENGINE = Memory")?
+        assert none.column_count() == 0
+        assert none.row_count() == 0
+
+        // The same code as through `query`, although chDB reports 1002 here.
+        let syntax = decode_failure<Text>(conn, "SELEC 1")
+        assert syntax.kind == ErrorKind.Query
+        assert syntax.code == 62
+        assert decode_failure<Text>(conn, "SELECT * FROM no_such_table").code == 60
+    }
+}
+
+test "a missing column, a wrong type and a nested type are decode errors" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let missing = decode_failure<Person>(conn, "SELECT 'x' AS name, toUInt8(1) AS age")
+        assert missing.kind == ErrorKind.Decode
+        assert std.text.contains(missing.message, "`score`")
+        assert std.text.contains(missing.message, "name, age")
+
+        let wrong = decode_failure<Text>(conn, "SELECT 1 AS v")
+        assert wrong.kind == ErrorKind.Decode
+        assert std.text.contains(wrong.message, "UInt8")
+        assert std.text.contains(wrong.message, "str")
+
+        let number_from_text = decode_failure<Wide>(conn, "SELECT '1' AS v")
+        assert number_from_text.kind == ErrorKind.Decode
+
+        let nested = decode_failure<Wide>(conn, "SELECT [1, 2, 3] AS v")
+        assert nested.kind == ErrorKind.Decode
+        assert std.text.contains(nested.message, "Array(UInt8)")
+    }
+}
+
+test "a row read through a column map that does not fit the table is an error, not a trap" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // `from_row` is what a derived `Row` implements. `Table.rows` calls it
+        // with a map it made itself; anyone else can call it with any map.
+        let table = conn.query_table("SELECT toInt64(7) AS v")?
+        assert Wide.from_row(table, 0, [0])?.v == 7
+        let past_columns: ErrorKind = try { let _ = Wide.from_row(table, 0, [5])?; ErrorKind.Query } catch { e => e.kind }
+        assert past_columns == ErrorKind.Decode
+        let short_map: Vec<u32> = []
+        let past_map: ErrorKind = try { let _ = Wide.from_row(table, 0, short_map)?; ErrorKind.Query } catch { e => e.kind }
+        assert past_map == ErrorKind.Decode
+        let past_rows: ErrorKind = try { let _ = Wide.from_row(table, 9, [0])?; ErrorKind.Query } catch { e => e.kind }
+        assert past_rows == ErrorKind.Decode
+    }
+}
+
+test "typed queries take named parameters" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let rows = conn.query_as_with_params<Numbered>(
+            "SELECT number AS n, concat({prefix:String}, toString(number)) AS s FROM numbers({count:UInt64})",
+            [Param.of("prefix", "行'; --"), Param.of("count", 3u64)])?
+        assert rows.len() == 3
+        assert rows[2].n == 2
+        assert rows[2].s == "行'; --2"
+
+        let none: Vec<Param> = Vec.new()
+        assert conn.query_table_with_params("SELECT 1 AS v", none)?.get<u8>(0, 0)? == 1
+
+        // A NUL byte in a value arrives; in a name it is refused.
+        let with_nul = conn.query_table_with_params("SELECT {v:String} AS v", [Param.of("v", "a\x00b")])?
+        assert with_nul.get<str>(0, 0)? == "a\x00b"
+        let nul = try {
+            let _ = conn.query_table_with_params("SELECT {v:String} AS v", [Param.of("v\x00", "x")])?
+            ErrorKind.Query
+        } catch { e => e.kind }
+        assert nul == ErrorKind.Argument
+    }
+}

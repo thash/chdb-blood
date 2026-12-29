@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Making a connection out of a number.
+//
+// expect: privacy_violation
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let fake = chdb.Connection { raw: 4096 }
+    chdb.Connection.close(move fake)
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

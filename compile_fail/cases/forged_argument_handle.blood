@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Making the handles of a scalar function's arguments out of numbers, which
+// would have read_arguments read any address.
+//
+// expect: privacy_violation
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let schema = chdb.ArgumentSchema { raw: 4096 }
+    let arguments = chdb.Arguments { raw: 8192 }
+    let _ = chdb.read_arguments(schema, arguments)?
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

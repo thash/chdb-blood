@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb.arrow
+
+// Tests for the Arrow bridge against the real libchdb.
+
+// The u64 at `row` of column `index`, which has to be a UInt64 column.
+priv fn u64_at(batch: arrow.RecordBatch, index: u64, row: u64) -> u64 {
+    match batch.column(index) {
+        .Primitive(p) => p.u64_at(row)
+        _ => { assert false; 0 }
+    }
+}
+
+priv fn i64_at(batch: arrow.RecordBatch, index: u64, row: u64) -> i64 {
+    match batch.column(index) {
+        .Primitive(p) => p.i64_at(row)
+        _ => { assert false; 0 }
+    }
+}
+
+// The text at `row` of column `index`; `.None` for NULL.
+priv fn text_at(batch: arrow.RecordBatch, index: u64, row: u64) -> Option<str> fails { arrow.Error } {
+    match batch.column(index) {
+        .Binary(b) => b.get_str(row)?
+        _ => { assert false; .None }
+    }
+}
+
+test "a query result arrives as record batches" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let result = query(conn, "SELECT number AS n, concat('行', toString(number)) AS s, number / 2 AS half, toInt64(number) - 2 AS signed FROM numbers(5)")?
+        assert result.schema.fields.len() == 4
+        assert result.schema.fields[0].name == "n" && result.schema.fields[0].data_type == arrow.DataType.UInt64
+        assert result.schema.fields[1].name == "s" && result.schema.fields[1].data_type == arrow.DataType.Utf8
+        assert result.schema.fields[2].data_type == arrow.DataType.Float64
+        assert result.schema.fields[3].data_type == arrow.DataType.Int64
+        assert result.row_count() == 5
+        assert result.batches.len() == 1
+
+        let batch = result.batches[0]
+        assert batch.num_rows() == 5 && batch.num_columns() == 4
+        assert u64_at(batch, 0, 4) == 4
+        assert text_at(batch, 1, 3)? == .Some("行3")
+        assert i64_at(batch, 3, 0) == -2
+        assert batch.column(2) is .Primitive(p) && p.f64_at(3) == 1.5
+    }
+}
+
+test "NULLs are Arrow nulls" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let result = query(conn, "SELECT if(number = 1, NULL, toString(number)) AS t, if(number = 2, NULL, toInt64(number)) AS i FROM numbers(3)")?
+        let batch = result.batches[0]
+        assert batch.column(0).null_count() == 1
+        assert text_at(batch, 0, 0)? == .Some("0")
+        assert text_at(batch, 0, 1)? is .None
+        assert batch.column(1).is_null(2) && !batch.column(1).is_null(0)
+    }
+}
+
+test "a result without rows has a schema and no batches" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let result = query(conn, "SELECT 1 AS x, 'a' AS s WHERE 0")?
+        assert result.schema.fields.len() == 2
+        assert result.schema.fields[1].name == "s"
+        assert result.row_count() == 0
+    }
+}
+
+test "a large result is whole, and a stream delivers the same rows in parts" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let sql = "SELECT number AS n, toString(number) AS s FROM numbers(200000)"
+        let whole = query(conn, sql)?
+        assert whole.row_count() == 200000
+        let sum = 0u64
+        for batch in whole.batches {
+            for row in 0..batch.num_rows() {
+                sum += u64_at(batch, 0, row)
+            }
+        }
+        assert sum == 19999900000
+
+        let stream = query_stream(conn, sql)?
+        defer BatchStream.close(move stream)
+        let parts = 0u64
+        let rows = 0u64
+        let streamed = 0u64
+        let last = ""
+        while stream.next()? is .Some(part) {
+            parts += 1
+            // Every part is a stream of its own and repeats the schema.
+            assert part.schema.fields.len() == 2 && part.schema.fields[0].name == "n"
+            for batch in part.batches {
+                rows += batch.num_rows()
+                for row in 0..batch.num_rows() {
+                    streamed += u64_at(batch, 0, row)
+                }
+                if text_at(batch, 1, batch.num_rows() - 1)? is .Some(t) {
+                    last = t
+                }
+            }
+        }
+        assert parts > 1
+        assert rows == 200000 && streamed == sum
+        assert last == "199999"
+    }
+}
+
+test "a stream without rows yields nothing, and one that is left early is cancelled" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        {
+            let empty = query_stream(conn, "SELECT 1 AS x WHERE 0")?
+            defer BatchStream.close(move empty)
+            assert empty.next()? is .None
+        }
+        {
+            let endless = query_stream(conn, "SELECT number FROM system.numbers")?
+            defer BatchStream.close(move endless)
+            assert endless.next()? is .Some(_)
+        }
+        // The connection is free again after both.
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+test "Arrow queries take named parameters" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let params = [chdb.Param.of("word", "it's"), chdb.Param.of("n", 3u64)]
+        let result = query_with_params(conn, "SELECT {word:String} AS w, number AS n FROM numbers({n:UInt64})", params)?
+        assert result.row_count() == 3
+        assert text_at(result.batches[0], 0, 2)? == .Some("it's")
+
+        let stream = query_stream_with_params(conn, "SELECT {word:String} AS w FROM numbers({n:UInt64})", params)?
+        defer BatchStream.close(move stream)
+        let .Some(part) = stream.next()? else {
+            assert false
+            return
+        }
+        assert part.batches[0].num_rows() == 3
+    }
+}
+
+test "record batches are inserted into a table" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE TABLE people (id Int64, name String, score Nullable(Float64)) ENGINE = MergeTree ORDER BY id", .CSV)?
+
+        let schema = arrow.Schema.new([
+            arrow.Field.new("id", arrow.DataType.Int64, false),
+            arrow.Field.new("name", arrow.DataType.Utf8, false),
+            arrow.Field.new("score", arrow.DataType.Float64, true),
+        ])
+        let ids: Vec<i64> = [1, 2, 3]
+        let names: Vec<str> = ["太郎", "it's \"quoted\"", ""]
+        let scores: Vec<Option<f64>> = [.Some(1.5), .None, .Some(-2.25)]
+        let first = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s(ids), arrow.Array.from_strs(names)?, arrow.Array.from_f64_options(scores)])?
+        let more_ids: Vec<i64> = [4]
+        let more_names: Vec<str> = ["last"]
+        let more_scores: Vec<Option<f64>> = [.Some(0.0)]
+        let second = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s(more_ids), arrow.Array.from_strs(more_names)?, arrow.Array.from_f64_options(more_scores)])?
+
+        let stats = insert(conn, "INSERT INTO people", schema, [first, second])?
+        assert stats.rows_written == 4
+        assert conn.query_str("SELECT id, name, score FROM people ORDER BY id", .TSV)? == "1\t太郎\t1.5\n2\tit\\'s \"quoted\"\t\\N\n3\t\t-2.25\n4\tlast\t0\n"
+    }
+}
+
+test "a table goes out as Arrow and comes back the same" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+        let _ = conn.query_bytes("CREATE TABLE source (id UInt32, name String, day Date32, score Nullable(Float64), flags Array(Int16)) ENGINE = Memory", .CSV)?
+        let _ = conn.query_bytes("INSERT INTO source SELECT number, concat('名前', toString(number)), toDate32('2026-01-01') + number, if(number % 3 = 0, NULL, number / 7), range(number % 4) FROM numbers(1000)", .CSV)?
+        let _ = conn.query_bytes("CREATE TABLE copy AS source", .CSV)?
+
+        let result = query(conn, "SELECT * FROM source ORDER BY id")?
+        let stats = insert(conn, "INSERT INTO copy", result.schema, result.batches)?
+        assert stats.rows_written == 1000
+        let fingerprint = "SELECT count(), sum(cityHash64(id, name, day, score, flags)) FROM "
+        assert conn.query_str("${fingerprint}copy", .CSV)? == conn.query_str("${fingerprint}source", .CSV)?
+    }
+}
+
+test "failures say which side they come from" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        // A statement chDB refuses is a chdb.Error with ClickHouse's code.
+        let code: i32 = try { let _ = query(conn, "SELEC 1")?; 0 } catch {
+            chdb.Error { code, .. } => code
+            _ => ?
+        }
+        assert code == 62
+
+        // A column type the arrow package does not have is an arrow.Error.
+        let unsupported = try { let _ = query(conn, "SELECT map('a', 1) AS m")?; false } catch {
+            arrow.Error.UnsupportedType => true
+            _ => ?
+        }
+        assert unsupported
+        // Cast in SQL, and it reads.
+        assert query(conn, "SELECT toString(map('a', 1)) AS m")?.row_count() == 1
+    }
+}
+
+test "record batches become a temporary table that SQL reads by name" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let schema = arrow.Schema.new([
+            arrow.Field.new("id", arrow.DataType.Int64, false),
+            arrow.Field.new("name", arrow.DataType.Utf8, false),
+            arrow.Field.new("score", arrow.DataType.Float64, true),
+        ])
+        let ids: Vec<i64> = [1, 2, 3]
+        let names: Vec<str> = ["太郎", "it's \"quoted\"", ""]
+        let scores: Vec<Option<f64>> = [.Some(1.5), .None, .Some(-2.25)]
+        let first = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s(ids), arrow.Array.from_strs(names)?, arrow.Array.from_f64_options(scores)])?
+        let more_ids: Vec<i64> = [4]
+        let more_names: Vec<str> = ["last"]
+        let more_scores: Vec<Option<f64>> = [.Some(0.0)]
+        let second = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s(more_ids), arrow.Array.from_strs(more_names)?, arrow.Array.from_f64_options(more_scores)])?
+
+        let stats = create_table(conn, "people", schema, [first, second])?
+        assert stats.rows_written == 4
+        assert conn.query_str("SELECT id, name, score FROM people ORDER BY id", .TSV)? == "1\t太郎\t1.5\n2\tit\\'s \"quoted\"\t\\N\n3\t\t-2.25\n4\tlast\t0\n"
+        // The column types come from the Arrow schema.
+        assert conn.query_str("SELECT toTypeName(id), toTypeName(name), toTypeName(score) FROM people LIMIT 1", .TSV)? == "Int64\tString\tNullable(Float64)\n"
+        // It joins with other tables, and other connections do not see it.
+        assert conn.query_str("SELECT count() FROM people AS a JOIN people AS b ON a.id = b.id", .TSV)? == "4\n"
+        let other = db.connect()?
+        defer chdb.Connection.close(move other)
+        let code: i32 = try { let _ = other.query_bytes("SELECT * FROM people", .CSV)?; 0 } catch { e => e.code }
+        assert code == 60
+
+        // A name that is taken is refused, and the table that has it is untouched.
+        let no_batches: Vec<arrow.RecordBatch> = Vec.new()
+        let taken: i32 = try { let _ = create_table(conn, "people", schema, no_batches)?; 0 } catch {
+            chdb.Error { code, .. } => code
+            _ => ?
+        }
+        assert taken != 0
+        assert conn.query_str("SELECT count() FROM people", .TSV)? == "4\n"
+
+        // A table without rows, under a name that needs quoting.
+        let none = create_table(conn, "empty `one`", schema, no_batches)?
+        assert none.rows_written == 0
+        assert conn.query_str("SELECT count() FROM `empty \\`one\\``", .TSV)? == "0\n"
+    }
+}
+
+test "batches of another schema are refused before a table is made" {
+    provide { chdb.Sys } {
+        let db = chdb.Database.open_memory()?
+        defer chdb.Database.close(move db)
+        let conn = db.connect()?
+        defer chdb.Connection.close(move conn)
+
+        let asked = arrow.Schema.new([arrow.Field.new("id", arrow.DataType.Int64, false)])
+        let other = arrow.Schema.new([arrow.Field.new("name", arrow.DataType.Utf8, false)])
+        let names: Vec<str> = ["a", "b"]
+        let batch = arrow.RecordBatch.new(other, [arrow.Array.from_strs(names)?])?
+
+        // The mismatch is the arrow package's to report.
+        let mismatch = try { let _ = create_table(conn, "mixed", asked, [batch.clone()])?; false } catch {
+            arrow.Error.TypeMismatch => true
+            _ => ?
+        }
+        assert mismatch
+        // And nothing of the attempt is left: not even an empty table.
+        assert conn.query_str("SELECT count() FROM system.tables WHERE is_temporary AND name = 'mixed'", .TSV)? == "0\n"
+
+        // The same for an insert: the table it names keeps its rows.
+        let _ = conn.query_bytes("CREATE TABLE target (id Int64) ENGINE = Memory", .CSV)?
+        let refused = try { let _ = insert(conn, "INSERT INTO target", asked, [batch])?; false } catch {
+            arrow.Error.TypeMismatch => true
+            _ => ?
+        }
+        assert refused
+        assert conn.query_str("SELECT count() FROM target", .TSV)? == "0\n"
+        // The connection is not left busy by a half-opened insert.
+        assert conn.query_str("SELECT 1", .TSV)? == "1\n"
+    }
+}

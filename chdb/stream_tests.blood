@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace chdb
+
+// Tests of stream.blood. As in query_tests.blood, nothing here calls
+// chdb.shutdown().
+
+test "a stream delivers the same bytes as a plain query, in several chunks" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let sql = "SELECT number, toString(number * 7) FROM numbers(200000)"
+        let whole = conn.query_bytes(sql, .CSV)?
+
+        let stream = conn.query_stream(sql, .CSV)?
+        defer QueryStream.close(move stream)
+        let joined = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        let chunks: u64 = 0
+        while stream.next_into(mut chunk)? {
+            assert !chunk.is_empty()
+            joined.push_bytes(chunk.view_of())
+            chunks += 1
+        }
+        assert chunks > 1
+        assert chunk.is_empty()
+        assert std.bytes.eq(joined.view_of(), whole.view_of())
+
+        // Asking again after the end is harmless.
+        assert !stream.next_into(mut chunk)?
+        assert stream.next()? is .None
+    }
+}
+
+test "next returns each chunk as its own buffer" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let stream = conn.query_stream("SELECT number FROM numbers(3)", .CSV)?
+        defer QueryStream.close(move stream)
+        let .Some(first) = stream.next()? else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(first.view_of(), "0\n1\n2\n")
+        assert stream.next()? is .None
+    }
+}
+
+test "a stream without rows ends at once" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let empty = conn.query_stream("SELECT 1 WHERE 0", .CSV)?
+        defer QueryStream.close(move empty)
+        assert empty.next()? is .None
+    }
+}
+
+test "a header line arrives with the first rows of a stream" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let sql = "SELECT number AS n FROM numbers(2)"
+        let whole = conn.query_bytes(sql, .CSVWithNames)?
+        assert std.bytes.eq(whole.view_of(), "\"n\"\n0\n1\n")
+
+        let stream = conn.query_stream(sql, .CSVWithNames)?
+        defer QueryStream.close(move stream)
+        let joined = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        while stream.next_into(mut chunk)? {
+            joined.push_bytes(chunk.view_of())
+        }
+        assert std.bytes.eq(joined.view_of(), whole.view_of())
+    }
+}
+
+test "small blocks give many chunks through one reused buffer" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        assert conn.query_bytes("SET max_block_size = 1000", .CSV)?.is_empty()
+        let stream = conn.query_stream("SELECT number FROM numbers(10000)", .CSV)?
+        defer QueryStream.close(move stream)
+        let chunk = std.bytes.Bytes.new()
+        let chunks: u64 = 0
+        let bytes: u64 = 0
+        while stream.next_into(mut chunk)? {
+            chunks += 1
+            bytes += chunk.len()
+        }
+        assert chunks >= 5
+        // 10 one-digit, 90 two-digit, 900 three-digit and 9000 four-digit numbers, each with a newline.
+        assert bytes == 48890
+    }
+}
+
+test "text with Japanese and NUL bytes streams unchanged" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let stream = conn.query_stream("SELECT '日本語', 'a\\0b' FROM numbers(2)", .TSVRaw)?
+        defer QueryStream.close(move stream)
+        let joined = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        while stream.next_into(mut chunk)? {
+            joined.push_bytes(chunk.view_of())
+        }
+        assert std.bytes.eq(joined.view_of(), "日本語\ta\x00b\n日本語\ta\x00b\n")
+    }
+}
+
+test "an error part-way through a stream is raised, and the stream is over" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let stream = conn.query_stream("SELECT throwIf(number = 300000, 'boom') FROM numbers(1000000)", .CSV)?
+        defer QueryStream.close(move stream)
+        let chunk = std.bytes.Bytes.new()
+        let good: u64 = 0
+        let message: str = try {
+            while stream.next_into(mut chunk)? {
+                good += 1
+            }
+            ""
+        } catch { e => e.message }
+        assert good > 0
+        assert std.text.contains(message, "boom")
+        assert !stream.next_into(mut chunk)?
+
+        // The connection is unaffected.
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+test "a statement that cannot be streamed is refused when the stream is opened" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        for sql in ["SELEC 1", "CREATE TABLE t (x Int32) ENGINE = Memory"] {
+            let message: str = try {
+                let stream = conn.query_stream(sql, .CSV)?
+                QueryStream.close(move stream)
+                ""
+            } catch { e => e.message }
+            assert std.text.contains(message, "Streaming query is not supported")
+        }
+    }
+}
+
+test "closing a stream early cancels the query and leaves the connection usable" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        for _round in 0..20 {
+            // Far more rows than anyone will fetch.
+            let stream = conn.query_stream("SELECT number FROM numbers(100000000000)", .CSV)?
+            defer QueryStream.close(move stream)
+            assert stream.next()? is .Some(_)
+        }
+        // A stream that was never fetched from can be closed too.
+        let untouched = conn.query_stream("SELECT number FROM numbers(100000000000)", .CSV)?
+        QueryStream.close(move untouched)
+
+        assert conn.query_str("SELECT 1", .CSV)? == "1\n"
+    }
+}
+
+test "two streams and a plain query take turns on one connection" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let a = conn.query_stream("SELECT number FROM numbers(200000)", .CSV)?
+        defer QueryStream.close(move a)
+        let b = conn.query_stream("SELECT number + 5000000 FROM numbers(200000)", .CSV)?
+        defer QueryStream.close(move b)
+
+        let chunk = std.bytes.Bytes.new()
+        assert a.next_into(mut chunk)?
+        assert std.bytes.starts_with(chunk.view_of(), "0\n1\n")
+        assert b.next_into(mut chunk)?
+        assert std.bytes.starts_with(chunk.view_of(), "5000000\n")
+        assert conn.query_str("SELECT 42", .CSV)? == "42\n"
+        assert a.next_into(mut chunk)?
+        assert !std.bytes.starts_with(chunk.view_of(), "0\n")
+    }
+}
+
+test "a stream takes named parameters too" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        let stream = conn.query_stream_with_params(
+            "SELECT concat({word:String}, toString(number)) FROM numbers({n:UInt64})", .TSVRaw,
+            [Param.of("word", "行'"), Param.of("n", 3u64)])?
+        defer QueryStream.close(move stream)
+        let joined = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        while stream.next_into(mut chunk)? {
+            joined.push_bytes(chunk.view_of())
+        }
+        assert std.bytes.eq(joined.view_of(), "行'0\n行'1\n行'2\n")
+    }
+}

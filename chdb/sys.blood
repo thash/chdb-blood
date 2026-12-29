@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// The C side: every function of libchdb (and the few of libc) that this
+/// package calls, and the C structs they take.
+///
+/// Everything here is private to the package. `Sys` itself is public, because
+/// a program has to be able to write `provide { chdb.Sys }`, but its
+/// operations are not, so other packages reach chDB only through the checked
+/// functions in the other files.
+///
+/// Each declaration has the C prototype it binds as a comment above it, taken
+/// from the chdb.h that was installed with the library. The two are compared
+/// by `blood-bindgen check` during development.
+namespace chdb
+
+// chDB's handles are pointers to structs it owns. Blood carries each one as an
+// opaque 64-bit value. These `Copy` handles exist only for the duration of one
+// C call; the `linear` types below are what callers hold.
+@repr(transparent) @derive(Copy)
+priv struct DbHandle { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct ConnHandle { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct ResultHandle { priv raw: u64 }
+
+// A column of one chunk of a columnar result. chDB owns it; it is valid until
+// the result it came from is destroyed.
+@repr(transparent) @derive(Copy)
+priv struct ColumnHandle { priv raw: u64 }
+
+// A streaming INSERT in progress. chDB owns it until chdb_destroy_insert_stream.
+@repr(transparent) @derive(Copy)
+priv struct InsertHandle { priv raw: u64 }
+
+// A block of C memory that this package got from `malloc` and must `free`.
+// Blood has no way to take the address of one of its own buffers without
+// `std.Unsafe`, so the few arrays that C reads through a pointer stored in a
+// struct are built in C memory instead: its address is simply what malloc
+// returned, and it cannot move or be freed early by Blood.
+@repr(transparent) @derive(Copy)
+priv struct CBlock { priv raw: u64 }
+
+// typedef struct chdb_open_options {
+//     uint32_t struct_size; int read_only; int argc; const char * const * argv;
+// } chdb_open_options;
+// A `@repr(C)` struct parameter crosses as a pointer to it. `argv` is the
+// address of an array of C strings, carried as a number.
+@repr(C) @derive(Copy)
+priv struct RawOpenOptions {
+    struct_size: u32
+    read_only: i32
+    argc: i32
+    argv: u64
+}
+
+// typedef struct chdb_connect_options {
+//     uint32_t struct_size; int read_only; int argc; const char * const * argv;
+// } chdb_connect_options;
+@repr(C) @derive(Copy)
+priv struct RawConnectOptions {
+    struct_size: u32
+    read_only: i32
+    argc: i32
+    argv: u64
+}
+
+// A place in C memory that chDB told this package about, read or written
+// with libc's memcpy. The number never becomes a Blood pointer.
+@repr(transparent) @derive(Copy)
+priv struct Address { priv raw: u64 }
+
+// struct ArrowSchema and struct ArrowArray of the Arrow C Data Interface
+// (arrow/c/abi.h), which is how chDB hands the arguments of a scalar function
+// over and takes its result. Every pointer, function pointers included, is
+// carried as a number. A struct is copied in or out whole with memcpy.
+@repr(C)
+priv struct RawArrowSchema {
+    format: u64
+    name: u64
+    metadata: u64
+    flags: i64
+    n_children: i64
+    children: u64
+    dictionary: u64
+    release: u64
+    private_data: u64
+}
+
+@repr(C)
+priv struct RawArrowArray {
+    length: i64
+    null_count: i64
+    offset: i64
+    n_buffers: i64
+    n_children: i64
+    buffers: u64
+    children: u64
+    dictionary: u64
+    release: u64
+    private_data: u64
+}
+
+// typedef struct chdb_scalar_function_options {
+//     size_t struct_size; const char * const * argument_types; size_t argument_count;
+//     const char * return_type; uint32_t flags; chdb_scalar_function_callback callback;
+//     void * user_data; void (*destroy)(void * user_data);
+// } chdb_scalar_function_options;
+@repr(C) @derive(Copy)
+priv struct RawScalarOptions {
+    struct_size: u64
+    argument_types: u64
+    argument_count: u64
+    return_type: u64
+    flags: u32
+    callback: std.ffi.CFn<fn(u64, ArgumentSchema, Arguments, ResultSchema, ResultArray, ErrorBuffer, ErrorSize) -> i32>
+    user_data: u64
+    destroy: std.ffi.CFn<fn(u64) -> ()>
+}
+
+// typedef struct chdb_column_source {
+//     size_t struct_size; const char * name; const char * type; const void * values;
+//     const int64_t * offsets; const int64_t * lengths; const uint8_t * nulls;
+//     const struct chdb_column_source * dictionary;
+//     int64_t null_bit_offset; int64_t null_sentinel; int64_t epoch_offset; int64_t code_base;
+//     uint64_t dictionary_size;
+//     uint32_t layout; uint32_t value_width; uint32_t null_encoding; uint32_t time_unit;
+//     uint32_t code_layout; uint32_t reserved;
+// } chdb_column_source;
+// One column of a table in host memory. Written into a malloc block with
+// memcpy; chDB reads it there.
+@repr(C)
+priv struct RawColumnSource {
+    struct_size: u64
+    name: u64
+    type_name: u64
+    values: u64
+    offsets: u64
+    lengths: u64
+    nulls: u64
+    dictionary: u64
+    null_bit_offset: i64
+    null_sentinel: i64
+    epoch_offset: i64
+    code_base: i64
+    dictionary_size: u64
+    layout: u32
+    value_width: u32
+    null_encoding: u32
+    time_unit: u32
+    code_layout: u32
+    reserved: u32
+}
+
+// typedef struct chdb_query_analysis_v1 {
+//     uint32_t struct_size; uint32_t statement_count; uint32_t flags; uint32_t query_class;
+// } chdb_query_analysis_v1;
+// chDB fills it in through a pointer, so it crosses as `mut`.
+@repr(C) @derive(Copy)
+priv struct RawQueryAnalysis {
+    struct_size: u32
+    statement_count: u32
+    flags: u32
+    query_class: u32
+}
+
+/// The functions of libchdb that this package calls.
+///
+/// Roots wire `provide { chdb.Sys }`. Every operation is private, so other
+/// packages reach chDB only through the checked functions of this package.
+///
+/// `shareable` says that tasks on other threads may call these functions,
+/// which Blood takes on trust for C. The grounds: chdb.h calls its query and
+/// close functions thread-safe and says how a host with several threads is
+/// to use them ("prefer one connection per thread; calls sharing a
+/// connection run one at a time"), chdb_interrupt and chdb_shutdown are
+/// documented as callable from any thread, and the libc functions here are
+/// thread-safe. The one thing chdb.h asks of the caller, that a stream is not
+/// fetched from two threads at once, cannot happen: a `QueryStream` is
+/// `linear`, and Blood lets only one task hold a linear value.
+pub shareable extern service Sys {
+    // const char * chdb_version(void);
+    priv fn version() -> std.ffi.CStr = "chdb_version";
+    // const char * chdb_engine_version(void);
+    priv fn engine_version() -> std.ffi.CStr = "chdb_engine_version";
+    // chdb_state chdb_open(const char * path, const chdb_open_options * opts, chdb_database * out_db);
+    priv fn open(path: Option<std.ffi.CStr>, opts: RawOpenOptions, mut out_db: Option<DbHandle>) -> u32 = "chdb_open";
+    // void chdb_close_database(chdb_database * db);
+    priv fn close_database(mut db: Option<DbHandle>) = "chdb_close_database";
+    // chdb_state chdb_connect_database(chdb_database db, const chdb_connect_options * opts, chdb_connection * out_conn);
+    priv fn connect_database(db: DbHandle, opts: RawConnectOptions, mut out_conn: Option<ConnHandle>) -> u32 = "chdb_connect_database";
+    // void chdb_set_signal_handlers_enabled(int enabled);
+    priv fn set_signal_handlers_enabled(enabled: i32) = "chdb_set_signal_handlers_enabled";
+    // void chdb_reset_signal_handlers(void);
+    priv fn reset_signal_handlers() = "chdb_reset_signal_handlers";
+    // void chdb_close_conn(chdb_connection * conn);
+    priv fn close_conn(mut conn: Option<ConnHandle>) = "chdb_close_conn";
+    // void chdb_interrupt(chdb_connection conn);
+    priv fn interrupt(conn: ConnHandle) = "chdb_interrupt";
+    // chdb_state chdb_set(chdb_connection conn, const char * key, const char * value);
+    // `value` may be NULL, which resets the setting or removes the parameter.
+    priv fn set(conn: ConnHandle, key: std.ffi.CStr, value: Option<std.ffi.CStr>) -> u32 = "chdb_set";
+    // const char * chdb_get(chdb_connection conn, const char * key);
+    // NULL for a name chDB does not know. The text is chDB's, valid until the
+    // next chdb_get on the same thread, so it is copied at once.
+    priv fn get(conn: ConnHandle, key: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "chdb_get";
+    // chdb_result * chdb_query_n(chdb_connection conn, const char * query, size_t query_len, const char * format, size_t format_len);
+    priv fn query_n(conn: ConnHandle, query: [u8], format: [u8]) -> Option<ResultHandle> = "chdb_query_n";
+    // chdb_result * chdb_query_with_params_n(chdb_connection conn, const char * query, size_t query_len,
+    //     const char * format, size_t format_len,
+    //     const char * const * param_names, const size_t * param_name_lens,
+    //     const char * const * param_values, const size_t * param_value_lens, size_t param_count);
+    // Each array of strings crosses as a pointer to 64-bit slots that hold the
+    // addresses of the strings, with an array of their lengths beside it.
+    priv fn query_with_params_n(conn: ConnHandle, query: [u8], format: [u8], @ptr names: [u64], @ptr name_lens: [u64], @ptr values: [u64], @ptr value_lens: [u64], count: std.ffi.CSize) -> Option<ResultHandle> = "chdb_query_with_params_n";
+    // chdb_result * chdb_stream_query_with_params_n(chdb_connection conn, const char * query, size_t query_len,
+    //     const char * format, size_t format_len,
+    //     const char * const * param_names, const size_t * param_name_lens,
+    //     const char * const * param_values, const size_t * param_value_lens, size_t param_count);
+    priv fn stream_query_with_params_n(conn: ConnHandle, query: [u8], format: [u8], @ptr names: [u64], @ptr name_lens: [u64], @ptr values: [u64], @ptr value_lens: [u64], count: std.ffi.CSize) -> Option<ResultHandle> = "chdb_stream_query_with_params_n";
+    // chdb_result * chdb_stream_query_n(chdb_connection conn, const char * query, size_t query_len, const char * format, size_t format_len);
+    priv fn stream_query_n(conn: ConnHandle, query: [u8], format: [u8]) -> Option<ResultHandle> = "chdb_stream_query_n";
+    // chdb_result * chdb_stream_fetch_result(chdb_connection conn, chdb_result * result);
+    priv fn stream_fetch_result(conn: ConnHandle, stream: ResultHandle) -> Option<ResultHandle> = "chdb_stream_fetch_result";
+    // void chdb_stream_cancel_query(chdb_connection conn, chdb_result * result);
+    priv fn stream_cancel_query(conn: ConnHandle, stream: ResultHandle) = "chdb_stream_cancel_query";
+    // void chdb_destroy_query_result(chdb_result * result);
+    priv fn destroy_query_result(r: ResultHandle) = "chdb_destroy_query_result";
+    // chdb_insert_stream chdb_stream_insert_n(chdb_connection conn, const char * query, size_t query_len, const char * format, size_t format_len);
+    // chdb.h promises a handle even on failure; `Option` so that a NULL would not trap.
+    priv fn stream_insert_n(conn: ConnHandle, query: [u8], format: [u8]) -> Option<InsertHandle> = "chdb_stream_insert_n";
+    // chdb_insert_stream chdb_stream_insert_with_params_n(chdb_connection conn, const char * query, size_t query_len,
+    //     const char * format, size_t format_len,
+    //     const char * const * param_names, const size_t * param_name_lens,
+    //     const char * const * param_values, const size_t * param_value_lens, size_t param_count);
+    priv fn stream_insert_with_params_n(conn: ConnHandle, query: [u8], format: [u8], @ptr names: [u64], @ptr name_lens: [u64], @ptr values: [u64], @ptr value_lens: [u64], count: std.ffi.CSize) -> Option<InsertHandle> = "chdb_stream_insert_with_params_n";
+    // chdb_state chdb_stream_append(chdb_insert_stream stream, const void * data, size_t len);
+    priv fn stream_append(stream: InsertHandle, data: [u8]) -> u32 = "chdb_stream_append";
+    // chdb_result * chdb_stream_done(chdb_insert_stream stream);
+    priv fn stream_done(stream: InsertHandle) -> Option<ResultHandle> = "chdb_stream_done";
+    // void chdb_stream_cancel_insert(chdb_insert_stream stream);
+    priv fn stream_cancel_insert(stream: InsertHandle) = "chdb_stream_cancel_insert";
+    // const char * chdb_stream_insert_error(chdb_insert_stream stream);
+    priv fn stream_insert_error(stream: InsertHandle) -> Option<std.ffi.Ptr<u8>> = "chdb_stream_insert_error";
+    // void chdb_destroy_insert_stream(chdb_insert_stream stream);
+    priv fn destroy_insert_stream(stream: InsertHandle) = "chdb_destroy_insert_stream";
+    // const char * chdb_result_error(chdb_result * result);
+    // A plain pointer rather than a CStr: the message is not always valid UTF-8.
+    // `Option` because NULL means "no error"; a bare `Ptr` return traps on NULL.
+    priv fn result_error(r: ResultHandle) -> Option<std.ffi.Ptr<u8>> = "chdb_result_error";
+    // int chdb_result_error_code(chdb_result * result);
+    priv fn result_error_code(r: ResultHandle) -> i32 = "chdb_result_error_code";
+    // char * chdb_result_buffer(chdb_result * result);
+    // NULL when the statement produced no output.
+    priv fn result_buffer(r: ResultHandle) -> Option<std.ffi.Ptr<u8>> = "chdb_result_buffer";
+    // size_t chdb_result_length(chdb_result * result);
+    priv fn result_length(r: ResultHandle) -> std.ffi.CSize = "chdb_result_length";
+    // uint64_t chdb_result_rows_read(chdb_result * result);
+    priv fn result_rows_read(r: ResultHandle) -> u64 = "chdb_result_rows_read";
+    // double chdb_result_elapsed(chdb_result * result);
+    priv fn result_elapsed(r: ResultHandle) -> f64 = "chdb_result_elapsed";
+    // uint64_t chdb_result_bytes_read(chdb_result * result);
+    priv fn result_bytes_read(r: ResultHandle) -> u64 = "chdb_result_bytes_read";
+    // uint64_t chdb_result_storage_rows_read(chdb_result * result);
+    priv fn result_storage_rows_read(r: ResultHandle) -> u64 = "chdb_result_storage_rows_read";
+    // uint64_t chdb_result_storage_bytes_read(chdb_result * result);
+    priv fn result_storage_bytes_read(r: ResultHandle) -> u64 = "chdb_result_storage_bytes_read";
+    // uint64_t chdb_result_rows_written(chdb_result * result);
+    priv fn result_rows_written(r: ResultHandle) -> u64 = "chdb_result_rows_written";
+    // uint64_t chdb_result_bytes_written(chdb_result * result);
+    priv fn result_bytes_written(r: ResultHandle) -> u64 = "chdb_result_bytes_written";
+    // chdb_result * chdb_backup_database_n(chdb_connection conn, const char * database, size_t database_len,
+    //     const char * file_path, size_t file_path_len, const char * base_file_path, size_t base_file_path_len);
+    // `base_file_path` is a bare pointer with its length beside it, so that a
+    // full backup can pass a real NULL.
+    priv fn backup_database_n(conn: ConnHandle, database: [u8], file_path: [u8], @ptr base_file_path: Option<[u8]>, base_file_path_len: std.ffi.CSize) -> Option<ResultHandle> = "chdb_backup_database_n";
+    // chdb_result * chdb_restore_database_n(chdb_connection conn, const char * database, size_t database_len,
+    //     const char * file_path, size_t file_path_len);
+    priv fn restore_database_n(conn: ConnHandle, database: [u8], file_path: [u8]) -> Option<ResultHandle> = "chdb_restore_database_n";
+    // chdb_state chdb_classify_query_n(chdb_connection conn, const char * sql, size_t sql_len,
+    //     const char * target_database, size_t target_database_len, chdb_query_analysis_v1 * out_analysis);
+    priv fn classify_query_n(conn: ConnHandle, sql: [u8], @ptr target_database: Option<[u8]>, target_database_len: std.ffi.CSize, mut out_analysis: RawQueryAnalysis) -> u32 = "chdb_classify_query_n";
+    // chdb_result * chdb_create_scalar_function(chdb_connection conn, const char * name, const chdb_scalar_function_options * options);
+    priv fn create_scalar_function(conn: ConnHandle, name: std.ffi.CStr, options: RawScalarOptions) -> Option<ResultHandle> = "chdb_create_scalar_function";
+    // chdb_result * chdb_drop_scalar_function(chdb_connection conn, const char * name);
+    priv fn drop_scalar_function(conn: ConnHandle, name: std.ffi.CStr) -> Option<ResultHandle> = "chdb_drop_scalar_function";
+    // chdb_result * chdb_register_table(chdb_connection conn, const char * table_name,
+    //     const chdb_column_source * const * columns, size_t column_count, uint64_t row_count,
+    //     void * user_data, void (*destroy)(void * user_data));
+    // `columns` is the address of an array of descriptor addresses inside a
+    // block this package allocated; `user_data` is that block.
+    priv fn register_table(conn: ConnHandle, table_name: std.ffi.CStr, columns: Address, column_count: std.ffi.CSize, row_count: u64, user_data: CBlock, destroy: std.ffi.CFn<fn(CBlock) -> ()>) -> Option<ResultHandle> = "chdb_register_table";
+    // chdb_result * chdb_unregister_table(chdb_connection conn, const char * table_name);
+    priv fn unregister_table(conn: ConnHandle, table_name: std.ffi.CStr) -> Option<ResultHandle> = "chdb_unregister_table";
+    // chdb_state chdb_shutdown(void);
+    priv fn shutdown() -> u32 = "chdb_shutdown";
+    // chdb_result * chdb_query_columns_n(chdb_connection conn, const char * query, size_t query_len);
+    priv fn query_columns_n(conn: ConnHandle, query: [u8]) -> Option<ResultHandle> = "chdb_query_columns_n";
+    // chdb_result * chdb_query_columns_with_params_n(chdb_connection conn, const char * query, size_t query_len,
+    //     const char * const * param_names, const size_t * param_name_lens,
+    //     const char * const * param_values, const size_t * param_value_lens, size_t param_count);
+    priv fn query_columns_with_params_n(conn: ConnHandle, query: [u8], @ptr names: [u64], @ptr name_lens: [u64], @ptr values: [u64], @ptr value_lens: [u64], count: std.ffi.CSize) -> Option<ResultHandle> = "chdb_query_columns_with_params_n";
+    // int chdb_result_column_count(chdb_result * result);
+    priv fn result_column_count(r: ResultHandle) -> i32 = "chdb_result_column_count";
+    // const char * chdb_result_column_name(chdb_result * result, int col);
+    priv fn result_column_name(r: ResultHandle, col: i32) -> Option<std.ffi.CStr> = "chdb_result_column_name";
+    // const char * chdb_result_column_type(chdb_result * result, int col);
+    priv fn result_column_type(r: ResultHandle, col: i32) -> Option<std.ffi.CStr> = "chdb_result_column_type";
+    // uint64_t chdb_result_row_count(chdb_result * result);
+    priv fn result_row_count(r: ResultHandle) -> u64 = "chdb_result_row_count";
+    // uint64_t chdb_result_chunk_count(chdb_result * result);
+    priv fn result_chunk_count(r: ResultHandle) -> u64 = "chdb_result_chunk_count";
+    // chdb_column chdb_result_column(chdb_result * result, uint64_t chunk, int col);
+    priv fn result_column(r: ResultHandle, chunk: u64, col: i32) -> Option<ColumnHandle> = "chdb_result_column";
+    // uint32_t chdb_column_layout(chdb_column column);
+    priv fn column_layout(c: ColumnHandle) -> u32 = "chdb_column_layout";
+    // uint64_t chdb_column_row_count(chdb_column column);
+    priv fn column_row_count(c: ColumnHandle) -> u64 = "chdb_column_row_count";
+    // uint32_t chdb_column_value_width(chdb_column column);
+    priv fn column_value_width(c: ColumnHandle) -> u32 = "chdb_column_value_width";
+    // const void * chdb_column_values(chdb_column column);
+    priv fn column_values(c: ColumnHandle) -> Option<std.ffi.Ptr<u8>> = "chdb_column_values";
+    // const uint64_t * chdb_column_offsets(chdb_column column);
+    priv fn column_offsets(c: ColumnHandle) -> Option<std.ffi.Ptr<u64>> = "chdb_column_offsets";
+    // const uint8_t * chdb_column_null_map(chdb_column column);
+    priv fn column_null_map(c: ColumnHandle) -> Option<std.ffi.Ptr<u8>> = "chdb_column_null_map";
+    // const char * chdb_column_type(chdb_column column);
+    priv fn column_type(c: ColumnHandle) -> Option<std.ffi.CStr> = "chdb_column_type";
+    // size_t chdb_column_child_count(chdb_column column);
+    priv fn column_child_count(c: ColumnHandle) -> std.ffi.CSize = "chdb_column_child_count";
+    // chdb_column chdb_column_child(chdb_column column, size_t index);
+    priv fn column_child(c: ColumnHandle, index: std.ffi.CSize) -> Option<ColumnHandle> = "chdb_column_child";
+    // const char * chdb_column_child_name(chdb_column column, size_t index);
+    priv fn column_child_name(c: ColumnHandle, index: std.ffi.CSize) -> Option<std.ffi.CStr> = "chdb_column_child_name";
+    // void * memcpy(void * dest, const void * src, size_t n);   (libc; `n` counts bytes, 8 per offset)
+    priv fn copy_offsets(@ptr mut dst: [u64], src: std.ffi.Ptr<u64>, n: std.ffi.CSize) -> u64 = "memcpy";
+    // int usleep(useconds_t usec);   (libc)
+    priv fn usleep(usec: u32) -> i32 = "usleep";
+    // size_t strlen(const char * s);   (libc)
+    priv fn strlen(s: std.ffi.Ptr<u8>) -> std.ffi.CSize = "strlen";
+    // void * memcpy(void * dest, const void * src, size_t n);   (libc)
+    priv fn memcpy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> u64 = "memcpy";
+    // void * malloc(size_t size);   (libc)
+    priv fn malloc(size: std.ffi.CSize) -> Option<CBlock> = "malloc";
+    // void free(void * ptr);   (libc)
+    priv fn free(block: CBlock) = "free";
+    // The address of that same function, for chDB to call when it has
+    // finished with a block: `void (*destroy)(void * user_data)` is exactly
+    // what `free` is, so no function has to be written for it.
+    @c_symbol("free")
+    priv fn free_address() -> std.ffi.CFn<fn(CBlock) -> ()>;
+    // void * memcpy(void * dest, const void * src, size_t n);   (libc; into a malloc'ed block, `n` in bytes)
+    priv fn copy_words_to_block(dst: CBlock, @ptr src: [u64], n: std.ffi.CSize) -> u64 = "memcpy";
+    // The rest are memcpy and strlen again, between Blood values and places in
+    // C memory. One declaration per pair of types, because Blood checks the
+    // types of each call; `n` is always in bytes.
+    priv fn load_schema(mut dst: RawArrowSchema, src: Address, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn load_array(mut dst: RawArrowArray, src: Address, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn store_schema(dst: Address, src: RawArrowSchema, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn store_array(dst: Address, src: RawArrowArray, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn load_words(@ptr mut dst: [u64], src: Address, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn load_bytes(@ptr mut dst: [u8], src: Address, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn store_bytes(dst: Address, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn store_words(dst: Address, @ptr src: [u64], n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn store_column_source(dst: Address, src: RawColumnSource, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn strlen_at(s: Address) -> std.ffi.CSize = "strlen";
+}

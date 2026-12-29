@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+Package {
+    name: "hello"
+    version: "0.1.0"
+    entry: "hello.main"
+    // The only host access this program has: writing to stdout and stderr.
+    caps: [.Stdio]
+    // `allow_ffi` is this package's consent to link the C library behind `chdb`.
+    deps: [Dep { name: "chdb", allow_ffi: true }]
+}

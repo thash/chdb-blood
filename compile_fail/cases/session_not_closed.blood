@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// A session that is opened and never closed, which would leave its
+// directory behind.
+//
+// expect: linear_not_consumed
+namespace misuse
+
+fn run() needs { chdb.Sys, std.sys.Fs, std.sys.Env } fails { chdb.Error } {
+    let session = chdb.session.Session.temporary()?
+    let _ = session.connection().query_bytes("SELECT 1", .CSV)?
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys, std.sys.Host } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Calling libchdb directly, around the checked functions.
+//
+// expect: sealed_field_write
+namespace misuse
+
+fn run() needs { chdb.Sys } fails { chdb.Error } {
+    let _ = chdb.Sys.shutdown()
+}
+
+pub fn main() -> u8 {
+    provide { chdb.Sys } {
+        try { run()?; 0 } catch {
+            chdb.Error { .. } => 1
+        }
+    }
+}

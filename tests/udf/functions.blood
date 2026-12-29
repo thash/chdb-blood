@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace udf_tests
+
+// The functions under test. Each is the pieces `chdb.udf` describes: a plain
+// Blood function, the entry point chDB calls, and, in `Entry` at the end of
+// the file, the entry point's address.
+
+// ---------------------------------------------------------------------------
+// double: the smallest function
+// ---------------------------------------------------------------------------
+
+fn double(args: chdb.Table) -> chdb.ColumnValues fails { chdb.Error } {
+    let out: Vec<i64> = Vec.with_capacity(args.row_count())
+    for row in 0..args.row_count() {
+        out.push(args.get<i64>(0, row)? * 2)
+    }
+    chdb.ColumnValues.of(out)
+}
+
+@c_fn("udf_tests_double")
+pub fn double_entry(user_data: u64, schema: chdb.ArgumentSchema, arguments: chdb.Arguments, result_schema: chdb.ResultSchema, result: chdb.ResultArray, error: chdb.ErrorBuffer, error_size: chdb.ErrorSize) -> i32 needs { chdb.Sys, chdb.udf.Callbacks } {
+    chdb.udf.run(chdb.udf.Call { schema, arguments, result_schema, result, error, error_size }) { args => try double(args) }
+}
+
+// ---------------------------------------------------------------------------
+// render: says what arrived, for any argument types
+// ---------------------------------------------------------------------------
+
+// The value at `row` of `c` as text, going by what kind of column it is. The
+// text is what the tests compare, so it shows exactly what Blood read.
+fn render_cell(c: chdb.Column, row: u64) -> str fails { chdb.Error } {
+    if c.is_null(row) {
+        return "NULL"
+    }
+    let kind = c.kind()
+    if kind == chdb.Kind.Int { return "${c.get<i64>(row)?}" }
+    if kind == chdb.Kind.UInt { return "${c.get<u64>(row)?}" }
+    if kind == chdb.Kind.Float { return "${c.get<f64>(row)?}" }
+    if kind == chdb.Kind.Bool { return if c.get<bool>(row)? { "true" } else { "false" } }
+    if kind == chdb.Kind.Text {
+        // Text that is not UTF-8 arrives when the function asks for bytes.
+        let bytes = c.get<std.bytes.Bytes>(row)?
+        return try { "'${std.text.from_utf8_slice(bytes.view_of())?}'" } catch { std.Malformed { .. } => "x'${std.enc.hex_str(bytes.view_of())}'" }
+    }
+    if kind == chdb.Kind.Bytes { return "x'${std.enc.hex_str(c.get<std.bytes.Bytes>(row)?.view_of())}'" }
+    if kind == chdb.Kind.Date { return std.time.format_date(c.get<std.time.Date>(row)?) }
+    if kind == chdb.Kind.DateTime { return "${c.get<std.time.Timestamp>(row)?.ns}ns" }
+    if kind == chdb.Kind.Time { return "${c.get<std.time.Duration>(row)?.ns}ns" }
+    if kind == chdb.Kind.Decimal { return c.get<decimal.Decimal>(row)?.to_str() }
+    if kind == chdb.Kind.Array || kind == chdb.Kind.Map {
+        let .Some(range) = c.element_range(row) else {
+            fail chdb.udf.failure("no element range")
+        }
+        let .Some(elements) = c.child(0) else {
+            fail chdb.udf.failure("no elements")
+        }
+        let out = "["
+        for i in range.0..range.1 {
+            if i > range.0 {
+                out.push(", ")
+            }
+            out.push(render_cell(elements, i)?)
+        }
+        out.push("]")
+        return out
+    }
+    if kind == chdb.Kind.Tuple {
+        let out = "("
+        for k in 0..c.child_count() {
+            let .Some(element) = c.child(k) else {
+                fail chdb.udf.failure("no tuple element")
+            }
+            if k > 0 {
+                out.push(", ")
+            }
+            out.push(render_cell(element, row)?)
+        }
+        out.push(")")
+        return out
+    }
+    fail chdb.udf.failure("column `${c.name()}` has a kind this test does not render")
+}
+
+// Each row as "type: value | type: value", one part per argument.
+fn render(args: chdb.Table) -> chdb.ColumnValues fails { chdb.Error } {
+    let out: Vec<str> = Vec.with_capacity(args.row_count())
+    for row in 0..args.row_count() {
+        let line = ""
+        for k in 0..args.column_count() {
+            let .Some(c) = args.column(k) else {
+                fail chdb.udf.failure("no column $k")
+            }
+            if k > 0 {
+                line.push(" | ")
+            }
+            line.push("${c.type_name()}: ${render_cell(c, row)?}")
+        }
+        out.push(line)
+    }
+    chdb.ColumnValues.of(out)
+}
+
+@c_fn("udf_tests_render")
+pub fn render_entry(user_data: u64, schema: chdb.ArgumentSchema, arguments: chdb.Arguments, result_schema: chdb.ResultSchema, result: chdb.ResultArray, error: chdb.ErrorBuffer, error_size: chdb.ErrorSize) -> i32 needs { chdb.Sys, chdb.udf.Callbacks } {
+    chdb.udf.run(chdb.udf.Call { schema, arguments, result_schema, result, error, error_size }) { args => try render(args) }
+}
+
+// ---------------------------------------------------------------------------
+// produce: returns each Blood type, chosen by the number it is registered with
+// ---------------------------------------------------------------------------
+
+// Row i of the Int64 argument is n; what comes back depends on `which`.
+fn produce(which: u64, args: chdb.Table) -> chdb.ColumnValues fails { chdb.Error } {
+    let n: Vec<i64> = Vec.with_capacity(args.row_count())
+    for row in 0..args.row_count() {
+        n.push(args.get<i64>(0, row)?)
+    }
+    if which == 1 { return chdb.ColumnValues.of([x.to_i8() for x in n]) }
+    if which == 2 { return chdb.ColumnValues.of([x.to_i16() for x in n]) }
+    if which == 3 { return chdb.ColumnValues.of([x.to_i32() for x in n]) }
+    if which == 4 { return chdb.ColumnValues.of([x - 9223372036854775807 for x in n]) }
+    if which == 5 { return chdb.ColumnValues.of([x.to_u8() for x in n]) }
+    if which == 6 { return chdb.ColumnValues.of([x.to_u16() for x in n]) }
+    if which == 7 { return chdb.ColumnValues.of([x.to_u32() for x in n]) }
+    if which == 8 { return chdb.ColumnValues.of([18446744073709551615 - x.cast_unsigned() for x in n]) }
+    if which == 9 { return chdb.ColumnValues.of([x.to_f32() / 4.0 for x in n]) }
+    if which == 10 { return chdb.ColumnValues.of([x.to_f64() / 8.0 for x in n]) }
+    if which == 11 { return chdb.ColumnValues.of([x % 2 == 0 for x in n]) }
+    if which == 12 { return chdb.ColumnValues.of(["行 $x \"quoted\"\ttab" for x in n]) }
+    if which == 13 {
+        // Bytes that are not UTF-8.
+        let out: Vec<std.bytes.Bytes> = Vec.with_capacity(n.len())
+        for x in n {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(255)
+            b.push_byte(0)
+            b.push_byte(x.to_u8())
+            out.push(b)
+        }
+        return chdb.ColumnValues.of(out)
+    }
+    if which == 14 {
+        let out: Vec<decimal.Decimal> = Vec.with_capacity(n.len())
+        for x in n {
+            out.push(decimal.Decimal.from_i64_scale(x * 125 - 1, 2) ?? decimal.Decimal.ZERO)
+        }
+        return chdb.ColumnValues.of(out)
+    }
+    if which == 15 { return chdb.ColumnValues.of([std.time.civil_from_days(20454 + x) for x in n]) }
+    if which == 16 { return chdb.ColumnValues.of([std.time.Timestamp { ns: 1798588799123456789 + x } for x in n]) }
+    if which == 17 {
+        let out: Vec<Option<i64>> = [if x % 2 == 0 { .Some(x) } else { .None } for x in n]
+        return chdb.ColumnValues.of(out)
+    }
+    if which == 18 {
+        let out: Vec<Option<str>> = [if x % 3 == 0 { .None } else { .Some("s$x") } for x in n]
+        return chdb.ColumnValues.of(out)
+    }
+    if which == 19 {
+        // Text that chDB converts to the declared Array type.
+        return chdb.ColumnValues.of(["[$x, ${x + 1}]" for x in n])
+    }
+    if which == 20 {
+        // One value too few.
+        let short: Vec<i64> = Vec.new()
+        for i in 1..n.len() {
+            short.push(n[i])
+        }
+        return chdb.ColumnValues.of(short)
+    }
+    if which == 21 {
+        fail chdb.udf.failure("the function gave up on ${n.len()} rows: 理由 \"quoted\"")
+    }
+    if which == 22 {
+        let none: Vec<Option<f64>> = [.None for _x in n]
+        return chdb.ColumnValues.of(none)
+    }
+    if which == 23 {
+        // How many rows this call was asked to answer for.
+        return chdb.ColumnValues.of([n.len() for _x in n])
+    }
+    if which == 24 { return chdb.ColumnValues.of([Narrow { x: 7 } for _x in n]) }
+    if which == 25 { return chdb.ColumnValues.of([Wide { x: 7 } for _x in n]) }
+    fail chdb.udf.failure("unknown selector $which")
+}
+
+// Result types that say one thing and do another. Any package can implement
+// `chdb.ToColumnValue`, so `chdb` has to refuse these and not let chDB read
+// past the bytes that are really there.
+
+// Appends `v` the way its own type does.
+fn append_as<T: chdb.ToColumnValue>(v: T, mut r: chdb.ColumnValues) -> bool { T.append(v, mut r) }
+
+// Says it is 8 bytes a value and appends 1.
+@derive(Copy)
+struct Narrow { x: u8 }
+impl chdb.ToColumnValue for Narrow {
+    fn kind() -> chdb.ValueKind { .Int64 }
+    fn nullable() -> bool { false }
+    fn append(v: Narrow, mut r: chdb.ColumnValues) -> bool { append_as(v.x, mut r) }
+    fn append_null(mut r: chdb.ColumnValues) { let _ = append_as(0u8, mut r) }
+}
+
+// Says it is 1 byte a value and appends three.
+@derive(Copy)
+struct Wide { x: u8 }
+impl chdb.ToColumnValue for Wide {
+    fn kind() -> chdb.ValueKind { .UInt8 }
+    fn nullable() -> bool { false }
+    fn append(v: Wide, mut r: chdb.ColumnValues) -> bool { append_as("abc", mut r) }
+    fn append_null(mut r: chdb.ColumnValues) { let _ = append_as("abc", mut r) }
+}
+
+@c_fn("udf_tests_produce")
+pub fn produce_entry(user_data: u64, schema: chdb.ArgumentSchema, arguments: chdb.Arguments, result_schema: chdb.ResultSchema, result: chdb.ResultArray, error: chdb.ErrorBuffer, error_size: chdb.ErrorSize) -> i32 needs { chdb.Sys, chdb.udf.Callbacks } {
+    chdb.udf.run(chdb.udf.Call { schema, arguments, result_schema, result, error, error_size }) { args => try produce(user_data, args) }
+}
+
+// ---------------------------------------------------------------------------
+// as_text: writes its argument the way ClickHouse's toString does
+// ---------------------------------------------------------------------------
+
+fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+// Appends the value at `row` of `c` as `toString` writes it. `nested` says
+// the value is inside an Array, Tuple or Map, where text and dates are
+// quoted. The random test compares this with chDB's own `toString`.
+fn push_as_text(c: chdb.Column, row: u64, nested: bool, mut out: std.bytes.Bytes) fails { chdb.Error } {
+    if c.is_null(row) {
+        out.push_str("NULL")
+        return
+    }
+    let kind = c.kind()
+    if kind == chdb.Kind.Int {
+        out.push_str("${c.get<i64>(row)?}")
+        return
+    }
+    if kind == chdb.Kind.UInt {
+        out.push_str("${c.get<u64>(row)?}")
+        return
+    }
+    if kind == chdb.Kind.Text {
+        let bytes = c.get<std.bytes.Bytes>(row)?
+        if !nested {
+            out.push_bytes(bytes.view_of())
+            return
+        }
+        out.push_byte(39)
+        for i in 0..bytes.len() {
+            let b = bytes.view_of()[i]
+            if b == 39 { out.push_str("\\'") }
+            else if b == 92 { out.push_str("\\\\") }
+            else if b == 10 { out.push_str("\\n") }
+            else if b == 9 { out.push_str("\\t") }
+            else if b == 0 { out.push_str("\\0") }
+            else if b == 13 { out.push_str("\\r") }
+            else if b == 8 { out.push_str("\\b") }
+            else if b == 12 { out.push_str("\\f") }
+            else { out.push_byte(b) }
+        }
+        out.push_byte(39)
+        return
+    }
+    if kind == chdb.Kind.Date || kind == chdb.Kind.DateTime {
+        if nested {
+            out.push_byte(39)
+        }
+        if kind == chdb.Kind.Date {
+            out.push_str(std.time.format_date(c.get<std.time.Date>(row)?))
+        } else {
+            // Whole seconds since the epoch, shown in UTC.
+            let seconds = c.get<i64>(row)?
+            out.push_str(std.time.format_date(std.time.civil_from_days(seconds / 86400)))
+            let of_day = seconds % 86400
+            out.push_str(" ${two_digits(of_day / 3600)}:${two_digits(of_day % 3600 / 60)}:${two_digits(of_day % 60)}")
+        }
+        if nested {
+            out.push_byte(39)
+        }
+        return
+    }
+    if kind == chdb.Kind.Decimal {
+        // ClickHouse leaves out the zeros at the end of the fraction.
+        let text = c.get<decimal.Decimal>(row)?.to_str()
+        let end = text.len()
+        if std.text.contains(text, ".") {
+            while end > 0 && text[(end - 1)..end] == "0" {
+                end -= 1
+            }
+            if end > 0 && text[(end - 1)..end] == "." {
+                end -= 1
+            }
+        }
+        out.push_str(text[0..end])
+        return
+    }
+    if kind == chdb.Kind.Array || kind == chdb.Kind.Map {
+        let .Some(range) = c.element_range(row) else {
+            fail chdb.udf.failure("no element range in `${c.name()}`")
+        }
+        let .Some(elements) = c.child(0) else {
+            fail chdb.udf.failure("no elements in `${c.name()}`")
+        }
+        out.push_str(if kind == chdb.Kind.Array { "[" } else { "{" })
+        for i in range.0..range.1 {
+            if i > range.0 {
+                out.push_str(",")
+            }
+            if kind == chdb.Kind.Array {
+                push_as_text(elements, i, true, mut out)?
+            } else {
+                // The elements of a Map are (key, value) tuples.
+                let .Some(keys) = elements.child(0) else { fail chdb.udf.failure("no keys in `${c.name()}`") }
+                let .Some(values) = elements.child(1) else { fail chdb.udf.failure("no values in `${c.name()}`") }
+                push_as_text(keys, i, true, mut out)?
+                out.push_str(":")
+                push_as_text(values, i, true, mut out)?
+            }
+        }
+        out.push_str(if kind == chdb.Kind.Array { "]" } else { "}" })
+        return
+    }
+    if kind == chdb.Kind.Tuple {
+        out.push_str("(")
+        for k in 0..c.child_count() {
+            let .Some(element) = c.child(k) else { fail chdb.udf.failure("no element $k in `${c.name()}`") }
+            if k > 0 {
+                out.push_str(",")
+            }
+            push_as_text(element, row, true, mut out)?
+        }
+        out.push_str(")")
+        return
+    }
+    fail chdb.udf.failure("`${c.name()}` is ${c.type_name()}, which as_text does not write")
+}
+
+fn as_text(args: chdb.Table) -> chdb.ColumnValues fails { chdb.Error } {
+    let .Some(c) = args.column(0) else {
+        fail chdb.udf.failure("as_text takes one argument")
+    }
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(args.row_count())
+    for row in 0..args.row_count() {
+        let text = std.bytes.Bytes.new()
+        push_as_text(c, row, false, mut text)?
+        out.push(text)
+    }
+    chdb.ColumnValues.of(out)
+}
+
+@c_fn("udf_tests_as_text")
+pub fn as_text_entry(user_data: u64, schema: chdb.ArgumentSchema, arguments: chdb.Arguments, result_schema: chdb.ResultSchema, result: chdb.ResultArray, error: chdb.ErrorBuffer, error_size: chdb.ErrorSize) -> i32 needs { chdb.Sys, chdb.udf.Callbacks } {
+    chdb.udf.run(chdb.udf.Call { schema, arguments, result_schema, result, error, error_size }) { args => try as_text(args) }
+}
+
+// ---------------------------------------------------------------------------
+// The addresses of the entry points
+// ---------------------------------------------------------------------------
+
+pub extern service Entry {
+    @c_symbol("udf_tests_double")
+    fn double() -> std.ffi.CFn<fn(u64, chdb.ArgumentSchema, chdb.Arguments, chdb.ResultSchema, chdb.ResultArray, chdb.ErrorBuffer, chdb.ErrorSize) -> i32>;
+    @c_symbol("udf_tests_render")
+    fn render() -> std.ffi.CFn<fn(u64, chdb.ArgumentSchema, chdb.Arguments, chdb.ResultSchema, chdb.ResultArray, chdb.ErrorBuffer, chdb.ErrorSize) -> i32>;
+    @c_symbol("udf_tests_produce")
+    fn produce() -> std.ffi.CFn<fn(u64, chdb.ArgumentSchema, chdb.Arguments, chdb.ResultSchema, chdb.ResultArray, chdb.ErrorBuffer, chdb.ErrorSize) -> i32>;
+    @c_symbol("udf_tests_as_text")
+    fn as_text() -> std.ffi.CFn<fn(u64, chdb.ArgumentSchema, chdb.Arguments, chdb.ResultSchema, chdb.ResultArray, chdb.ErrorBuffer, chdb.ErrorSize) -> i32>;
+}
