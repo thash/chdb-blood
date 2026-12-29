@@ -65,7 +65,7 @@ test "a stream without rows ends at once" {
     }
 }
 
-test "a header line arrives with the first rows of a stream" {
+test "a result of one chunk streams with its header line, as a plain query prints it" {
     provide { Sys } {
         let db = Database.open_memory()?
         defer Database.close(move db)
@@ -85,6 +85,83 @@ test "a header line arrives with the first rows of a stream" {
         }
         assert std.bytes.eq(joined.view_of(), whole.view_of())
     }
+}
+
+// What the documentation of `query_stream` says about formats with a header
+// or a frame, pinned down: if a later chDB formats a stream as a whole, this
+// fails and the documentation has to change with it.
+test "every chunk of a stream is formatted by itself" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // Small blocks, so that a short result takes several chunks.
+        assert conn.query_bytes("SET max_block_size = 1000", .CSV)?.is_empty()
+        let sql = "SELECT number AS n FROM numbers(5000)"
+        let header = "\"n\"\n"
+        let whole = conn.query_bytes(sql, .CSVWithNames)?
+
+        let stream = conn.query_stream(sql, .CSVWithNames)?
+        defer QueryStream.close(move stream)
+        let chunk = std.bytes.Bytes.new()
+        // The chunks with their header lines taken off.
+        let rows = std.bytes.Bytes.new()
+        let chunks: u64 = 0
+        while stream.next_into(mut chunk)? {
+            assert chunk.len() > header.len()
+            assert std.bytes.eq(chunk.view_of()[0..header.len()], header)
+            rows.push_bytes(chunk.view_of()[header.len()..chunk.len()])
+            chunks += 1
+        }
+        assert chunks > 1
+        // One header per chunk, where the plain query has one in all; the
+        // rows themselves are the same.
+        assert std.bytes.eq(rows.view_of(), whole.view_of()[header.len()..whole.len()])
+
+        // A format with a frame: every chunk is a JSON document of its own.
+        let framed = conn.query_stream(sql, .JSONCompact)?
+        defer QueryStream.close(move framed)
+        let documents: u64 = 0
+        while framed.next_into(mut chunk)? {
+            let text = chunk.view_of()
+            assert text[0] == 123
+            assert text[text.len() - 2] == 125
+            documents += 1
+        }
+        assert documents > 1
+    }
+}
+
+test "a stream leaves out the extra rows of totals and extremes" {
+    provide { Sys } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = db.connect()?
+        defer Connection.close(move conn)
+
+        // A plain query prints the rows, a blank line, and the extra rows.
+        let with_totals = "SELECT number % 2 AS k, count() AS c FROM numbers(4) GROUP BY k WITH TOTALS ORDER BY k"
+        assert conn.query_str(with_totals, .CSV)? == "0,2\n1,2\n\n0,4\n"
+        assert streamed(conn, with_totals)? == "0,2\n1,2\n"
+
+        let with_extremes = "SELECT number AS n FROM numbers(3) SETTINGS extremes = 1"
+        assert conn.query_str(with_extremes, .CSV)? == "0\n1\n2\n\n0\n2\n"
+        assert streamed(conn, with_extremes)? == "0\n1\n2\n"
+    }
+}
+
+// The whole output of `sql` as a CSV stream, chunks joined.
+priv fn streamed(conn: Connection, sql: str) -> str needs { Sys } fails { Error, std.Malformed } {
+    let stream = conn.query_stream(sql, .CSV)?
+    defer QueryStream.close(move stream)
+    let joined = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while stream.next_into(mut chunk)? {
+        joined.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_str(move joined)?
 }
 
 test "small blocks give many chunks through one reused buffer" {

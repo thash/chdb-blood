@@ -30,10 +30,17 @@ pub linear struct QueryStream {
 ///
 /// Several streams and ordinary queries may be in progress on one connection.
 ///
-/// A stream carries the rows of the result and whatever the format prints
-/// around them. With chDB 26.12.0 it is not always the same bytes as `query`:
-/// a result without rows streams as nothing at all (no header line, no empty
-/// JSON document), and the extra row of `WITH TOTALS` is not delivered.
+/// chDB runs the output format over each chunk separately. A stream is
+/// therefore the same bytes as `query` only for a format that prints rows and
+/// nothing else, such as `CSV`, `TSV` or `JSONEachRow`. A format with a header
+/// or a frame repeats it in every chunk: `CSVWithNames` starts each chunk
+/// with the header line, and `JSON` makes each chunk a document of its own.
+/// Chunks of such a format are to be read one by one, not joined.
+///
+/// With chDB 26.12.0 a stream also leaves things out: a result without rows
+/// streams as nothing at all (no header line, no empty JSON document), and
+/// the extra rows of `WITH TOTALS` and of the `extremes` setting are not
+/// delivered.
 pub fn Connection.query_stream(conn: Connection, sql: str, format: Format) -> QueryStream needs { Sys } fails { Error } {
     let format_name = format.name()
     opened(Sys.stream_query_n(ConnHandle { raw: conn.raw }, sql, format_name), conn)?
@@ -65,7 +72,9 @@ priv fn opened(returned: Option<ResultHandle>, conn: view Connection) -> QuerySt
 ///
 /// Passing the same buffer every time reuses its storage, so memory use stays
 /// at about one chunk however long the stream is. A chunk is one block of rows,
-/// 65409 rows by default; `SET max_block_size = N` changes that.
+/// 65409 rows by default; `SET max_block_size = N` changes that. Each chunk is
+/// formatted by itself; see `query_stream` for what that means for formats
+/// with a header.
 ///
 /// A query that fails part-way raises its error here. The stream is finished
 /// after that and still has to be closed.
@@ -87,8 +96,11 @@ pub fn QueryStream.next_into(mut stream: QueryStream, mut out: std.bytes.Bytes) 
     copy_output(chunk, mut out)
     let rows = Sys.result_rows_read(chunk)
     Sys.destroy_query_result(chunk)
-    // The end is a chunk with neither rows nor bytes. A chunk can have bytes
-    // without rows: the header line of a result that has no rows, for example.
+    // The end is a chunk with neither rows nor bytes. The bytes are checked
+    // as well as the rows, so that a chunk which held only what a format
+    // prints around its rows would be passed on and not taken for the end.
+    // chDB 26.12.0 was not seen to send such a chunk: a result without rows
+    // ends at once, without even a header line.
     if rows == 0 && out.is_empty() {
         stream.finished = true
         return false

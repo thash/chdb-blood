@@ -8,12 +8,19 @@
 // does not grow with the size of the result:
 //
 //   query "SELECT number FROM numbers(100000000)" | tail -1
+//
+// chDB formats each chunk by itself. For a format that prints only rows (CSV,
+// TSV, JSONEachRow) the chunks join into what a plain query prints. A format
+// with a header or a frame (CSVWithNames, JSON) repeats it in every chunk, so
+// a large result printed that way has a header line every 65409 rows.
 namespace query
 
 priv const USAGE: str = "usage: query SQL [FORMAT]
 
 Runs SQL in an in-memory chDB database and prints its output as FORMAT
 (default CSV). A SELECT is streamed, so its result may be larger than memory.
+A streamed result is formatted a chunk at a time: a FORMAT with a header or a
+frame, such as CSVWithNames or JSON, repeats it for every chunk of rows.
 "
 
 // Returns false if the reader of stdout went away before the end.
